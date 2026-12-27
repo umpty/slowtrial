@@ -32,7 +32,8 @@ IDEAS = 4
 LESS = 0.9
 MORE = 1.1
 QUICKER = 0.8
-SURE = 2.58
+SURE = 1.96
+EXTENSIONS = 2
 NEARLY = 1.25
 ACCEPTABLE = 3
 WORTH = 0.8
@@ -346,13 +347,28 @@ class Trial:
         self.found.runs = self.options.runs or how_often(
             sum(one.first.seconds for one in runners if one.first)
         )
-        for number in range(self.found.runs):
+        planned = self.found.runs
+        extensions = 0 if self.options.runs or planned < USUAL else EXTENSIONS
+        number = 0
+        while number < self.found.runs:
             self.progress(f"round {number + 1} of {self.found.runs}")
             turn = number % len(runners)
             for one in [*runners[turn:], *runners[:turn]]:
                 self.shelf.show(one.idea)
                 explain(self.server, one.text)
                 self._time(one)
+            number += 1
+            if number == self.found.runs and extensions and any(map(self._is_unclear, variants)):
+                self.found.runs += planned
+                extensions -= 1
+
+    def _is_unclear(self, one: Variant) -> bool:
+        """Whether more runs can show that something that reads less is quicker too."""
+        base = self.base.first
+        if base is None or one.first is None or not reads_less(one.first, base):
+            return False
+        quicker = statistics.median(one.times) < QUICKER * statistics.median(self.base.times)
+        return quicker and not compare_times(self.base.times, one.times)
 
     def _time(self, one: Variant) -> None:
         """Runs a variant once more. The least pages are its own: others may have read too."""

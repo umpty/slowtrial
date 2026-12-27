@@ -1,6 +1,7 @@
 """Decides whether a database is a copy that may be changed."""
 
 from dataclasses import dataclass, field
+from hashlib import blake2b
 
 import pymysql
 
@@ -113,7 +114,8 @@ def require(server: Server) -> None:
 
 def lock(server: Server) -> None:
     """One run at a time: two would disturb the times and the indexes of each other."""
-    if server.value("SELECT GET_LOCK(CONCAT('slowtrial ', MD5(%s)), 0)", (server.address.schema,)):
+    name = blake2b(server.address.schema.encode(), digest_size=16).hexdigest()
+    if server.value("SELECT GET_LOCK(%s, 0)", (f"slowtrial {name}",)):
         return
     raise StopError(f"another slowtrial is working on {server.address.schema}")
 

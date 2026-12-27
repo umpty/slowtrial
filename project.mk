@@ -2,7 +2,7 @@ IMAGE ?= mysql:8.4.13
 SEED ?= 0
 
 ifneq ($(shell docker version --format '{{.Server.Os}}' 2> /dev/null),linux)
-COVERAGE := 45
+COVERAGE := 80
 endif
 
 .PHONY: prove bench

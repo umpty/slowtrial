@@ -153,12 +153,14 @@ class Reader:
 
     def is_fixed(self, node: exp.Expr) -> bool:
         """Whether a value is the same for every row of this SELECT."""
-        if node.find(exp.Query, exp.Rand, exp.Uuid):
+        if node.find(exp.Rand, exp.Uuid):
             return False
         for column in node.find_all(exp.Column):
             if column.table and column.table.lower() in self.sources:
                 return False
-            if not column.table and (self.find(column) or not self.is_sure):
+            if column.table or column.find_ancestor(exp.Query) is not self.select:
+                continue
+            if self.find(column) or not self.is_sure:
                 return False
         return True
 
@@ -242,13 +244,13 @@ class Reader:
                 continue
             if self.is_fixed(other):
                 yield found, "equal" if is_equal else "ranges"
-            elif is_equal and not self._same_table(found[0], other):
+            elif is_equal and self._in_another(found[0], other):
                 yield found, "joins"
 
-    def _same_table(self, use: Use, other: exp.Expr) -> bool:
-        return any(
-            (found := self.find(one)) and found[0] is use for one in other.find_all(exp.Column)
-        )
+    def _in_another(self, use: Use, other: exp.Expr) -> bool:
+        """Whether a value comes from other tables only."""
+        owners = [self.find(one) for one in other.find_all(exp.Column)]
+        return bool(owners) and not any(one and one[0] is use for one in owners)
 
     def _mismatch(self, column: Column, other: exp.Expr) -> Hidden | None:
         """Whether the server has to turn every value of a text column into something else."""

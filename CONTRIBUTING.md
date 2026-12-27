@@ -17,7 +17,7 @@ runs the lint, tests and audit of CI. `make fmt` formats. A change is ready when
 
 ## Tests
 
-Most of this program only does something next to a database server. Where Docker has no Linux containers, as on the workers with macOS and Windows, the tests with a server are skipped and `project.mk` asks for 45 percent coverage instead of 90. On Linux in CI they cannot be skipped.
+Where Docker has no Linux containers, as on the workers with macOS and Windows, the tests with a server are skipped and `project.mk` asks for 80 percent coverage instead of 90: what talks to the server is not covered there. On Linux in CI they cannot be skipped.
 
 `SLOWTRIAL_IMAGES="mysql:8.0.46 mariadb:10.6.28" make test` runs them on other versions.
 

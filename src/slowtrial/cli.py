@@ -383,6 +383,9 @@ def watch_signals() -> None:
 def main() -> int:
     if sys.stdout is None:
         sys.exit(f"{PROGRAM}: there is no standard output")
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace", newline="\n")
     try:
         try:
             options = arguments().parse_args()

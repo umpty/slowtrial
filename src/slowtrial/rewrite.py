@@ -356,31 +356,40 @@ def pairs(sql: str, facts: Facts) -> list[Change]:
     """YEAR(x) = 2026 AND MONTH(x) = 9 as one range, when the two stand next to each other."""
     if facts.tree is None:
         return []
-    known: dict[int, Hidden] = {id(one.condition): one for use in facts.uses for one in use.hidden}
+    known = {id(one.condition): one for use in facts.uses for one in use.hidden}
     changes: list[Change] = []
     for both in facts.tree.find_all(exp.And):
         ends = [last(both.this), both.expression]
-        parts = {type(one.this): one for one in ends if isinstance(one, exp.EQ)}
-        year, month = parts.get(exp.Year), parts.get(exp.Month)
-        if year is None or month is None or id(year) not in known or id(month) not in known:
+        if not all(id(one) in known for one in ends):
             continue
-        column = bare(year.this.this)
-        name = written(sql, column)
-        number = whole(month.expression)
+        year, month = part(ends, exp.Year), part(ends, exp.Month)
+        span = around(sql, *ends)
+        if year is None or month is None or span is None:
+            continue
+        name, number = written(sql, year[0]), whole(month[1])
+        column = known[id(ends[0])].column
         if (
             name is None
-            or known[id(year)].column.type not in MOMENTS
-            or bare(month.this.this) != column
-            or not is_year(year.expression)
+            or year[0] != month[0]
+            or column.type not in {*MOMENTS, "date"}
+            or not is_year(year[1])
             or number not in range(1, 13)
-            or (span := around(sql, ends[0], ends[1])) is None
         ):
             continue
-        first = f"'{year.expression.this}-{number:02}-01'"
-        side = Side(sql, name, known[id(year)].column, column, year.this, "=", year.expression)
-        text, shown = ranged(side, first, "'?-?-01'", "MONTH")
+        side = Side(sql, name, column, year[0], year[0], "=", year[1])
+        text, shown = ranged(side, f"'{year[1].this}-{number:02}-01'", "'?-?-01'", "MONTH")
         changes.append(Change(mask(sql[slice(*span)]), shown, *span, text))
     return changes
+
+
+def part(ends: list[exp.Expr], kind: type[exp.Expr]) -> tuple[exp.Expr, exp.Expr] | None:
+    """The column in YEAR(x) = 2026 and the value, whichever side they are on."""
+    for one in ends:
+        if isinstance(one, exp.EQ):
+            for side, other in ((one.this, one.expression), (one.expression, one.this)):
+                if isinstance(side, kind) and isinstance(bare(side.this), exp.Column):
+                    return bare(side.this), other
+    return None
 
 
 def last(node: exp.Expr) -> exp.Expr:

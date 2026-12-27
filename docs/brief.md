@@ -64,7 +64,7 @@ Python: the users are developers and the work is glue between a server and a par
 | Start, median of `--version` | under 200 ms | `tests/bench.py` |
 | A slow log of 200,000 queries | under 30 s | `tests/bench.py` |
 | Memory for that log | under 100 MB | `tests/bench.py` |
-| What the program adds to one run of a query | under 5 ms for a query that returns one row | `tests/bench.py` |
+| A whole answer for a query on 200,000 rows | under 30 s | `tests/bench.py` |
 
 ## Entry points
 

@@ -15,6 +15,7 @@ from slowtrial.server import Reading
 
 MANY = 1000
 WASTE = 10
+MOST_NAMES = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +129,7 @@ def of_table(use: Use, step: Step | None, reading: Reading | None) -> Iterator[C
             f"match on the way",
         )
     elif step.reads_whole and wanted:
-        yield from without_index(use, wanted)
+        yield from without_index(use)
     elif is_wasteful and now:
         yield from half_used(use, now[0], wanted)
     if "filesort" in step.extra and use.order and is_wasteful:
@@ -140,9 +141,12 @@ def of_table(use: Use, step: Step | None, reading: Reading | None) -> Iterator[C
         )
 
 
-def without_index(use: Use, wanted: list[str]) -> Iterator[Cause]:
-    leading = [one for one in usable(use) if one.columns[0] in wanted]
-    behind = [one for one in usable(use) if set(one.columns[1:]) & set(wanted)]
+def without_index(use: Use) -> Iterator[Cause]:
+    """A table that is read as a whole. Only without conditions of its own a join counts."""
+    own = [*use.equal, *use.several, *use.ranges, *(one[0] for one in use.either)]
+    asked = list(dict.fromkeys(own or use.joins))
+    leading = [one for one in usable(use) if one.columns[0] in asked]
+    behind = [one for one in usable(use) if set(one.columns[1:]) & set(asked)]
     if leading and use.either:
         yield Cause(
             "either", use.alias, f"the conditions joined by OR on {use.alias} have no index each"
@@ -161,7 +165,7 @@ def without_index(use: Use, wanted: list[str]) -> Iterator[Cause]:
             "and no condition can use that",
         )
     else:
-        names = " or ".join(wanted[:4])
+        names = " or ".join(asked[:MOST_NAMES])
         yield Cause("no-index", use.alias, f"no index on {use.table.name} starts with {names}")
 
 

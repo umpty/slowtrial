@@ -65,6 +65,8 @@ def of_use(use: Use, has_descending: bool) -> Iterator[Idea]:
         return
     equal = familiar(table, use.equal)
     joined = [name for name in use.joins if name not in equal]
+    if any(set(one.columns) <= {*equal, *joined} for one in table.indexes if one.is_unique):
+        joined = []
     several = [name for name in use.several if name not in equal]
     ranges = [name for name in use.ranges if name not in equal]
     order = [one for one in use.order if one[0] not in equal]

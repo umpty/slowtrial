@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from tests.lab import SCRIPT
+from tests.lab import SCRIPT, Lab
 from tests.test_slowlog import entry
 
 STARTS = 30
@@ -48,6 +48,11 @@ def main() -> None:
     print(
         f"log: {size:.0f} MiB with {ENTRIES:,} queries in {seconds:.1f} s, {peak:.0f} MiB of memory"
     )
+    with Lab("mysql:8.4.13") as lab:
+        lab.load()
+        began = time.perf_counter()
+        lab.why("SELECT id FROM orders WHERE customer_id = 77 ORDER BY created_at DESC LIMIT 5")
+        print(f"why: {time.perf_counter() - began:.1f} s for three ideas on 200,000 rows")
 
 
 if __name__ == "__main__":

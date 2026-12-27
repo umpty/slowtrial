@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 from slowtrial.server import Row, Server, Value
 
-TEXTS = {"char", "varchar", "tinytext", "text", "mediumtext", "longtext", "enum", "set"}
+TEXTS = {"char", "varchar", "tinytext", "text", "mediumtext", "longtext"}
 LARGE = {
     "tinytext",
     "text",

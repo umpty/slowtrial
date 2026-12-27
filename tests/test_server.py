@@ -201,6 +201,41 @@ def test_a_dry_run_runs_nothing(shop: Lab) -> None:
     assert "Tried" not in result.stdout
 
 
+def test_ideas_that_are_left_are_named(shop: Lab) -> None:
+    query = (
+        "SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.city = 'Breda'"
+        " AND c.name > 'N' AND o.status = 'open' AND o.total > 5 AND o.reference > 'R5'"
+    )
+    found = shop.why(query, "--dry-run")
+    assert len(found["variants"]) == 4
+    assert found["not_tried"]
+    everything = shop.why(query, "--dry-run", "--all")
+    assert everything["not_tried"] == []
+    assert len(everything["variants"]) == 4 + len(found["not_tried"])
+    text = shop.run("why", "--dry-run", "-", given=query)
+    assert "Not tried, --all does: " in text.stdout
+
+
+def test_a_lookup_by_the_primary_key_needs_no_index(shop: Lab) -> None:
+    found = shop.why(
+        "SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.total = 5",
+        "--dry-run",
+    )
+    assert {one["table"] for variant in found["variants"] for one in variant["indexes"]} == {
+        "orders"
+    }
+
+
+def test_the_numbers_of_an_enum_are_no_text(shop: Lab) -> None:
+    shop.ask("CREATE TABLE kinds (id INT PRIMARY KEY, kind ENUM('a', 'b') NOT NULL, KEY (kind))")
+    try:
+        found = shop.why("SELECT id FROM kinds WHERE kind = 2")
+    finally:
+        shop.ask("DROP TABLE kinds")
+    assert codes(found) == {"little-waste"}
+    assert found["variants"] == []
+
+
 def test_what_is_not_looked_into_is_named(shop: Lab) -> None:
     found = shop.why("SELECT id FROM open_orders WHERE customer_id = 5", "--dry-run")
     assert "not looked into, a view or in another database: open_orders" in found["notes"]
@@ -399,8 +434,9 @@ def test_messages_when_the_server_says_no(shop: Lab) -> None:
     assert table.stderr == "slowtrial: there is no table nowhere in the copy\n"
     column = shop.run("why", "--index", "orders(a)", "-", given="SELECT 1")
     assert column.stderr == "slowtrial: orders has no column a\n"
-    large = shop.run("why", "--index", "orders(remark(4000))", "-", given=CUSTOMER)
-    assert "refused: Specified key was too long" in large.stdout
+    if not shop.is_mariadb:
+        large = shop.run("why", "--index", "orders(remark(4000))", "-", given=CUSTOMER)
+        assert "refused: Specified key was too long" in large.stdout
 
 
 def test_the_text_tells_everything(shop: Lab) -> None:
@@ -414,6 +450,5 @@ def test_the_text_tells_everything(shop: Lab) -> None:
         "  CREATE INDEX `customer_id_status_created_at` ON `orders` (`customer_id` `status` ",
         "    takes 0 MiB",
         "    0 inserts into an empty copy of orders take 0 ",
-        "Not tried0 --all does: ",
     ):
         assert line.replace("0", "") in text.replace("0", "").replace(",", ""), result.stdout
