@@ -272,6 +272,7 @@ def test_values_are_hidden(shop: Lab, arguments: list[str]) -> None:
         "SELECT id FROM orders WHERE created_at = CAST('Quetzalcoatl' AS DATETIME) AND total = 5",
         "SELECT id FROM orders WHERE 'Quetzalcoatl' 'Quetzalcoatl' FROM",
         "SELECT ST_GeomFromText('Quetzalcoatl')",
+        "SELECT id FROM orders WHERE WHERE reference = 'it''s Quetzalcoatl' AND total = 5",
         "SELECT 'Quetzalcoatl",
     ):
         result = shop.run("why", *arguments, "-", given=query)
