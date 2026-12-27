@@ -9,9 +9,11 @@ from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
+from slowtrial.lexer import code
 from slowtrial.schema import NUMBERS, Column, Table
 
 DIALECT = "mysql"
+DEEPEST = 60
 RANGES = (exp.GT, exp.GTE, exp.LT, exp.LTE)
 COMPARISONS = (exp.EQ, exp.NullSafeEQ, *RANGES)
 WRAPPERS = (exp.Paren, exp.TsOrDsToDate)
@@ -45,19 +47,26 @@ class Use:
     equal: list[str] = field(default_factory=list)
     several: list[str] = field(default_factory=list)
     ranges: list[str] = field(default_factory=list)
+    unequal: list[str] = field(default_factory=list)
     joins: list[str] = field(default_factory=list)
     order: list[tuple[str, bool]] = field(default_factory=list)
     group: list[str] = field(default_factory=list)
     either: list[list[str]] = field(default_factory=list)
     hidden: list[Hidden] = field(default_factory=list)
+    unserved: list[exp.Expr] = field(default_factory=list)
     needed: set[str] = field(default_factory=set)
     needs_all: bool = False
     is_limited: bool = False
+    is_compared: bool = False
 
     @property
-    def is_filtered(self) -> bool:
-        return bool(
-            self.equal or self.several or self.ranges or self.joins or self.either or self.hidden
+    def own(self) -> list[str]:
+        """The columns of conditions with a value, which an index can start with."""
+        either = [one[0] for one in self.either]
+        return list(
+            dict.fromkeys(
+                [*self.equal, *self.several, *self.ranges, *self.unequal, *either],
+            )
         )
 
 
@@ -75,6 +84,12 @@ class Facts:
 
 
 def parse(sql: str) -> exp.Expr | None:
+    depth = deepest = 0
+    for one in code(sql):
+        depth += (one.text == "(") - (one.text == ")")
+        deepest = max(deepest, depth)
+    if deepest > DEEPEST:
+        return None
     try:
         tree = sqlglot.parse_one(sql, dialect=DIALECT)
     except SqlglotError, RecursionError:
@@ -200,24 +215,41 @@ class Reader:
 
     def _each(self, condition: exp.Expr, served: set[str]) -> None:
         for one in conjuncts(condition):
-            if isinstance(one, exp.Or):
-                self._either(one, served)
-            else:
-                self._one(one, served)
+            is_known = (self._either if isinstance(one, exp.Or) else self._one)(one, served)
+            owners = {id(found[0]): found[0] for found in self._owners(one)}
+            for use in owners.values():
+                use.is_compared = True
+            if len(owners) == 1 and not is_known:
+                [use] = owners.values()
+                if use.alias.lower() in served:
+                    use.unserved.append(one)
 
-    def _one(self, condition: exp.Expr, served: set[str]) -> None:
+    def _owners(self, node: exp.Expr) -> Iterator[tuple[Use, Column]]:
+        for column in node.find_all(exp.Column):
+            if column.find_ancestor(exp.Query) is self.select and (found := self.find(column)):
+                yield found
+
+    def _one(self, condition: exp.Expr, served: set[str]) -> bool:
+        """Places a condition, and tells whether it could."""
+        is_known = False
         for column, place in self._served(condition):
             use, found = column
+            is_known = True
             if use.alias.lower() in served:
                 add(getattr(use, place), found.name.lower())
         for use, hidden in self._hidden(condition):
+            is_known = True
             if use.alias.lower() in served and hidden not in use.hidden:
                 use.hidden.append(hidden)
+        return is_known
 
     def _served(self, node: exp.Expr) -> Iterator[tuple[tuple[Use, Column], str]]:
         """The columns that an index can find the rows of a condition by."""
         if isinstance(node, COMPARISONS):
             yield from self._compared(node)
+            return
+        if isinstance(node, (exp.Not, exp.NEQ)):
+            yield from self._denied(node)
             return
         found = self.find(node.this) if isinstance(node.this, exp.Column) else None
         if found is None:
@@ -234,6 +266,18 @@ class Reader:
             yield found, "equal"
         elif isinstance(node, exp.Like) and not has_wildcard_first(node):
             yield from [(found, "ranges")] * self.is_fixed(node.expression)
+
+    def _denied(self, node: exp.Expr) -> Iterator[tuple[tuple[Use, Column], str]]:
+        """IS NOT NULL, <> and NOT IN, which are ranges with a hole in them."""
+        inner = node.this if isinstance(node, exp.Not) else node
+        found = self.find(inner.this) if isinstance(inner.this, exp.Column) else None
+        if found is None or not isinstance(inner, (exp.NEQ, exp.In, exp.Is)):
+            return
+        if inner.args.get("query") or isinstance(inner, exp.NEQ) is isinstance(node, exp.Not):
+            return
+        values = inner.expressions or [inner.expression]
+        if not any(self._mismatch(found[1], one) or not self.is_fixed(one) for one in values):
+            yield found, "unequal"
 
     def _compared(self, node: exp.Expr) -> Iterator[tuple[tuple[Use, Column], str]]:
         is_equal = isinstance(node, (exp.EQ, exp.NullSafeEQ))
@@ -300,7 +344,7 @@ class Reader:
                     [found] = inside.values()
                     yield found[0], Hidden(found[1], node, Obstacle.WRAPPED)
 
-    def _either(self, condition: exp.Or, served: set[str]) -> None:
+    def _either(self, condition: exp.Expr, served: set[str]) -> bool:
         branches = [
             [
                 (use, column.name.lower(), place)
@@ -311,15 +355,18 @@ class Reader:
             for branch in disjuncts(condition)
         ]
         if not all(branches):
-            return
+            return False
+        is_known = False
         for use in self.uses.values():
             columns = [[name for owner, name, _ in one if owner is use] for one in branches]
             if not all(columns):
                 continue
+            is_known = True
             if len({one[0] for one in columns}) == 1:
                 add(use.several, columns[0][0])
             else:
                 use.either.extend(one for one in columns if one not in use.either)
+        return is_known
 
     def _order(self) -> None:
         group = self.select.args.get("group")

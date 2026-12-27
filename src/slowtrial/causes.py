@@ -7,7 +7,7 @@ from itertools import pairwise
 from sqlglot import exp
 
 from slowtrial.clean import mask
-from slowtrial.facts import Facts, Hidden, Obstacle, Use
+from slowtrial.facts import DIALECT, Facts, Hidden, Obstacle, Use
 from slowtrial.lexer import code
 from slowtrial.plan import Step
 from slowtrial.schema import Index
@@ -16,6 +16,7 @@ from slowtrial.server import Reading
 MANY = 1000
 WASTE = 10
 MOST_NAMES = 4
+SMALL = 0.01
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +98,7 @@ def hidden_text(use: Use, hidden: Hidden) -> str:
     column = f"{use.alias}.{hidden.column.name}"
     behind = [one for one in usable(use) if one.columns[0] == hidden.column.name.lower()]
     index = f"index {shown(behind[0])}" if behind else "any index on it"
-    condition = mask(hidden.condition.sql(dialect="mysql"))
+    condition = mask(hidden.condition.sql(dialect=DIALECT))
     match hidden.obstacle:
         case Obstacle.NUMBER:
             other = hidden.other or "a number"
@@ -110,15 +111,18 @@ def hidden_text(use: Use, hidden: Hidden) -> str:
             return f"{condition} hides {column} from {index}"
 
 
+def is_small(step: Step, reading: Reading) -> bool:
+    """Whether a table is too small a part of the reading to be a reason."""
+    return step.actual is not None and step.actual < SMALL * reading.rows
+
+
 def of_table(use: Use, step: Step | None, reading: Reading | None) -> Iterator[Cause]:
-    if step is None:
+    if step is None or (reading and is_small(step, reading)):
         return
-    wanted = [*use.equal, *use.several, *use.joins, *use.ranges]
-    wanted += [name for branch in use.either for name in branch[:1] if name not in wanted]
     now = used(use, step)
     returned = reading.returned if reading else 0
     is_wasteful = step.actual is None or step.actual > max(MANY, WASTE * returned)
-    if step.reads_whole and not use.is_filtered:
+    if step.reads_whole and not (use.is_compared or use.joins):
         if not use.is_limited:
             yield Cause("everything", use.alias, f"it asks for every row of {use.table.name}")
     elif step.reads_whole and use.order and now and now[0].columns[0] == use.order[0][0]:
@@ -128,10 +132,14 @@ def of_table(use: Use, step: Step | None, reading: Reading | None) -> Iterator[C
             f"it follows index {shown(now[0])} for the order, and drops every row that does not "
             f"match on the way",
         )
-    elif step.reads_whole and wanted:
+    elif step.reads_whole and (use.own or use.joins):
         yield from without_index(use)
     elif is_wasteful and now:
-        yield from half_used(use, now[0], wanted)
+        yield from half_used(use, now[0])
+    if is_wasteful:
+        for one in use.unserved:
+            condition = mask(one.sql(dialect=DIALECT))
+            yield Cause("unserved", use.alias, f"no index can find the rows of {condition}")
     if "filesort" in step.extra and use.order and is_wasteful:
         names = ", ".join(name for name, _ in use.order)
         yield Cause(
@@ -143,8 +151,7 @@ def of_table(use: Use, step: Step | None, reading: Reading | None) -> Iterator[C
 
 def without_index(use: Use) -> Iterator[Cause]:
     """A table that is read as a whole. Only without conditions of its own a join counts."""
-    own = [*use.equal, *use.several, *use.ranges, *(one[0] for one in use.either)]
-    asked = list(dict.fromkeys(own or use.joins))
+    asked = use.own or use.joins
     leading = [one for one in usable(use) if one.columns[0] in asked]
     behind = [one for one in usable(use) if set(one.columns[1:]) & set(asked)]
     if leading and use.either:
@@ -169,8 +176,8 @@ def without_index(use: Use) -> Iterator[Cause]:
         yield Cause("no-index", use.alias, f"no index on {use.table.name} starts with {names}")
 
 
-def half_used(use: Use, index: Index, wanted: list[str]) -> Iterator[Cause]:
-    left = [name for name in dict.fromkeys(wanted) if name not in index.columns]
+def half_used(use: Use, index: Index) -> Iterator[Cause]:
+    left = [name for name in use.own if name not in index.columns]
     ranges = [name for name in index.columns if name in use.ranges]
     after = index.columns[index.columns.index(ranges[0]) + 1 :] if ranges else ()
     late = [name for name in after if name in use.equal]

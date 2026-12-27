@@ -22,6 +22,7 @@ def told(sql: str, steps: list[Step], *, is_mariadb: bool = False) -> list[Cause
         ("WHERE created_at > 5", WHOLE, "not-chosen", "created (created_at) fits"),
         ("WHERE customer_id = 5 OR created_at = 5", WHOLE, "either", "joined by OR"),
         ("", WHOLE, "everything", "every row of orders"),
+        ("WHERE CONCAT(status, 'x', remark) = 'a'", WHOLE, "unserved", "CONCAT(status, ?, remark)"),
         ("WHERE DATE(created_at) = '2026-01-01'", WHOLE, "hidden", "hides orders.created_at"),
         ("WHERE status = 5", WHOLE, "hidden", "compared with a number"),
         ("WHERE status LIKE '%a'", WHOLE, "hidden", "wildcard"),
@@ -60,6 +61,12 @@ def test_names_the_cause(query: str, plan: Step, code: str, words: str) -> None:
         assert [one.text for one in found if one.code == code and words in one.text]
     else:
         assert "offset" not in {one.code for one in found}
+
+
+def test_a_small_table_is_no_reason() -> None:
+    sql = "SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.city = 'a'"
+    found = told(sql, [step("c", "ALL", actual=9), step("o", "ALL", actual=1_000_000)])
+    assert {one.table for one in found} == {"o"}
 
 
 def test_a_hint_explains_why_an_index_is_not_used() -> None:

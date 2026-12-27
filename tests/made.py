@@ -74,7 +74,7 @@ def use(sql: str) -> Use:
     return facts(sql).uses[-1]
 
 
-def step(name: str, access: str, key: str = "", actual: int = 5000, extra: str = "") -> Step:
+def step(name: str, access: str, key: str = "", actual: int = 1_000_000, extra: str = "") -> Step:
     return Step(name, access, key, "", actual, extra, "SIMPLE", actual)
 
 

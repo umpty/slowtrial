@@ -39,6 +39,7 @@ The codes of causes:
 |---|---|
 | `hidden` | A condition keeps an index on its column from being used |
 | `no-index` | No index starts with a column of the conditions |
+| `unserved` | A condition that no index can help with, such as one over two columns |
 | `not-leading` | The columns are in an index, behind one that is not asked for |
 | `after-range` | A column stands in an index behind the one with a range |
 | `half` | An index finds the rows, and other conditions are checked one by one |

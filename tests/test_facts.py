@@ -19,6 +19,9 @@ ORDERS = "SELECT id FROM orders WHERE"
         ("total > 5 AND (customer_id < 6)", "ranges", ["total", "customer_id"]),
         ("total BETWEEN 5 AND 6", "ranges", ["total"]),
         ("status LIKE 'a%'", "ranges", ["status"]),
+        ("status <> 'a'", "unequal", ["status"]),
+        ("status NOT IN ('a', 'b')", "unequal", ["status"]),
+        ("status IS NOT NULL", "unequal", ["status"]),
         ("created_at > NOW() - INTERVAL 1 DAY", "ranges", ["created_at"]),
         ("customer_id IN (SELECT id FROM customers)", "joins", ["customer_id"]),
         ("customer_id = (SELECT MAX(id) FROM customers)", "equal", ["customer_id"]),
@@ -31,10 +34,10 @@ def test_places_conditions(condition: str, place: str, columns: list[str]) -> No
 @pytest.mark.parametrize(
     "condition",
     [
-        "customer_id <> 5",
-        "status NOT IN ('a', 'b')",
+        "status <> 5",
+        "CONCAT(status, remark) = 'a'",
         "NOT (customer_id = 5)",
-        "status IS NOT NULL",
+        "NOT status LIKE 'a%'",
         "total = customer_id",
         "customer_id = RAND()",
         "customer_id = 5 OR total + 1 = 3",
@@ -43,7 +46,9 @@ def test_places_conditions(condition: str, place: str, columns: list[str]) -> No
 )
 def test_leaves_conditions_that_no_index_serves(condition: str) -> None:
     found = use(f"{ORDERS} {condition}")
-    assert not found.equal + found.several + found.ranges + found.joins + found.either
+    assert found.own + found.joins == []
+    assert found.is_compared
+    assert found.unserved
 
 
 @pytest.mark.parametrize(

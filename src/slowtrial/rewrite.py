@@ -25,6 +25,8 @@ FORMATS = {
     "%Y": (re.compile(r"\d{4}"), "-01-01", "YEAR"),
 }
 FURTHEST = 60
+# After these the calendar of the server ends, and one more is NULL.
+LAST = {"DAY": "9999-12-31", "MONTH": "9999-12", "YEAR": "9999"}
 HINTS = {"USE", "FORCE"}
 OUTSIDE = "SELECT 1 FROM t WHERE"
 OWN_CAPITALS = ("_tr_", "turkish")
@@ -310,13 +312,16 @@ def formatted(side: Side) -> Condition | None:
     return ranged(side, f"'{first}'", f"'?{rest}'", unit)
 
 
-def ranged(side: Side, value: str, shown: str, unit: str) -> Condition:
+def ranged(side: Side, value: str, shown: str, unit: str) -> Condition | None:
     """A range from the first moment of a day, month or year to the first of the next one."""
+    is_last = value.startswith(f"'{LAST[unit]}")
+    if is_last and side.sign in {">", "<="}:
+        return None
 
     def write(first: str) -> str:
         after = f"{first} + INTERVAL 1 {unit}"
         return {
-            "=": f"{side.name} >= {first} AND {side.name} < {after}",
+            "=": f"{side.name} >= {first}" + ("" if is_last else f" AND {side.name} < {after}"),
             ">=": f"{side.name} >= {first}",
             "<": f"{side.name} < {first}",
             ">": f"{side.name} >= {after}",
@@ -377,8 +382,8 @@ def pairs(sql: str, facts: Facts) -> list[Change]:
         ):
             continue
         side = Side(sql, name, column, year[0], year[0], "=", year[1])
-        text, shown = ranged(side, f"'{year[1].this}-{number:02}-01'", "'?-?-01'", "MONTH")
-        changes.append(Change(mask(sql[slice(*span)]), shown, *span, text))
+        if made := ranged(side, f"'{year[1].this}-{number:02}-01'", "'?-?-01'", "MONTH"):
+            changes.append(Change(mask(sql[slice(*span)]), made[1], *span, made[0]))
     return changes
 
 

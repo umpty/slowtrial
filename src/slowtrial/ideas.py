@@ -68,7 +68,7 @@ def of_use(use: Use, has_descending: bool) -> Iterator[Idea]:
     if any(set(one.columns) <= {*equal, *joined} for one in table.indexes if one.is_unique):
         joined = []
     several = [name for name in use.several if name not in equal]
-    ranges = [name for name in use.ranges if name not in equal]
+    ranges = [name for name in [*use.ranges, *use.unequal] if name not in equal]
     order = [one for one in use.order if one[0] not in equal]
     shapes: list[tuple[list[str], list[tuple[str, bool]]]] = []
     if order:

@@ -29,7 +29,10 @@ MOMENTS = [
     "2025-12-31 23:59:59",
     "2026-01-01 00:00:00",
 ]
-DAYS = sorted({one[:10] for one in MOMENTS} | {"2024-02-01", "2025-02-28", "2027-01-01"})
+FAR = ["1000-01-01 00:00:00", "9999-11-30 23:59:59", "9999-12-01 00:00:00", "9999-12-31 23:59:59"]
+DAYS = sorted(
+    {one[:10] for one in MOMENTS + FAR} | {"2024-02-01", "2025-02-28", "2027-01-01", "9998-12-31"}
+)
 TEXTS = ["Abc", "abc", "ABC", "abc ", "abe", "", "7", "007", "7x", "\u00c9t\u00e9", "\u00e9t\u00e9"]
 NUMBERS = [-5, -1, 0, 1, 2, 5, 7, 100]
 ALL = "SELECT id, word FROM edges WHERE"
@@ -101,7 +104,7 @@ def make_edges(lab: Lab, chance: random.Random) -> None:
             " VALUES (%s, %s, %s, %s, %s, %s)",
             [
                 (
-                    chance.choice([None, *MOMENTS]),
+                    chance.choice([None, *MOMENTS, *FAR]),
                     chance.choice([None, *MOMENTS]),
                     chance.choice([None, *DAYS]),
                     chance.choice([None, *NUMBERS]),
