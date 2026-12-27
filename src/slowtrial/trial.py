@@ -332,6 +332,7 @@ class Trial:
 
     def _first(self, one: Variant) -> None:
         """Runs a variant once, to see whether it is used and reads less."""
+        self.signals.check()
         for index in one.idea:
             if index not in self.shelf.names:
                 self.progress(f"making index {index.shown}")
@@ -448,6 +449,7 @@ class Trial:
         extensions = 0 if self.options.runs or planned < USUAL else EXTENSIONS
         number = 0
         while number < self.found.runs:
+            self.signals.check()
             self.progress(f"round {number + 1} of {self.found.runs}")
             turn = number % len(runners)
             for one in [*runners[turn:], *runners[:turn]]:

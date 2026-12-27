@@ -60,6 +60,12 @@ class Signals:
             raise Stopped(number)
         tell("stopping, first what was made is removed")
 
+    def check(self) -> None:
+        """Stops when a signal came and the exception of it got lost in the code of others."""
+        if self.first is not None:
+            self.is_open = False
+            raise Stopped(self.first)
+
     def leave(self, number: int) -> None:
         left = f": {', '.join(self.made)} may still be there, and the next run removes it"
         tell(f"stopped at once{left if self.made else ''}")
@@ -72,15 +78,12 @@ class Signals:
         yield
         if was_open:
             self.is_open = True
-            if self.first is not None:
-                self.is_open = False
-                raise Stopped(self.first)
+            self.check()
 
     @contextmanager
     def let_in(self) -> Iterator[None]:
         """Signals end this block, inside of one that holds them."""
-        if self.first is not None:
-            raise Stopped(self.first)
+        self.check()
         self.is_open = True
         try:
             yield

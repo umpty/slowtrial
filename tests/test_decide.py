@@ -6,6 +6,7 @@ does not depend on a clock.
 
 import json
 from collections.abc import Callable
+from contextlib import suppress
 from typing import cast
 
 import pytest
@@ -362,4 +363,24 @@ def test_a_signal_in_the_work_ends_it_at_once() -> None:
     with pytest.raises(Stopped):
         trial.run()
     assert len([one for one in ran if one]) == 1
+    assert scripted.indexes == {}
+
+
+def test_the_work_does_not_go_on_when_a_signal_got_lost() -> None:
+    signals = Signals()
+    ran: list[frozenset[str]] = []
+
+    def answer(_: str, seen: frozenset[str]) -> Reading:
+        ran.append(seen)
+        if seen:
+            with suppress(Stopped):
+                signals.receive(2)
+        return FEW if seen else WHOLE
+
+    scripted = Scripted(answer)
+    trial = Trial(cast(Server, scripted), QUERY, Options(runs=50), lambda _: None, signals)
+    trial.tables = shop()
+    with pytest.raises(Stopped):
+        trial.run()
+    assert len(ran) < 6
     assert scripted.indexes == {}

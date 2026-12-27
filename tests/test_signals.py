@@ -1,9 +1,12 @@
 import os
 import time
 from collections.abc import Callable
+from contextlib import suppress
 
 import pytest
 
+from slowtrial.cli import code_of
+from slowtrial.errors import StopError, UsageError
 from slowtrial.signals import Signals, Stopped
 
 
@@ -64,6 +67,18 @@ def test_no_work_starts_after_a_signal() -> None:
                 pytest.fail("the work started")
 
     assert ended(work) == 2
+
+
+def test_a_signal_that_got_lost_still_counts() -> None:
+    """PyMySQL has places that swallow every exception."""
+    signals = Signals()
+    assert code_of(StopError("the connection is gone"), signals) == 1
+    assert code_of(UsageError("no query"), signals) == 2
+    signals.check()
+    with suppress(Stopped):
+        signals.receive(15)
+    assert ended(signals.check) == 15
+    assert code_of(StopError("the connection is gone"), signals) == 143
 
 
 def test_the_same_key_twice_is_one_signal(left: list[int]) -> None:

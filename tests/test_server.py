@@ -623,8 +623,8 @@ def test_a_signal_twice_at_once_still_removes_everything(shop: Lab) -> None:
         process.send_signal(signal.SIGTERM)
         process.send_signal(signal.SIGTERM)
         wait_for(lambda: running(shop, "DROP INDEX"))
-    process.communicate(timeout=300)
-    assert process.returncode == 143
+    _, errors = process.communicate(timeout=300)
+    assert process.returncode == 143, errors
     shop.reset()
 
 

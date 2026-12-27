@@ -409,6 +409,13 @@ def run(options: argparse.Namespace, signals: Signals) -> tuple[str, int]:
         raise stop from None
 
 
+def code_of(error: StopError | Stopped, signals: Signals) -> int:
+    """After a signal it is that signal that ended it, whatever went wrong because of it."""
+    if signals.first is not None:
+        return SIGNALLED + signals.first
+    return WRONG_USAGE if isinstance(error, UsageError) else FAILED
+
+
 def complain(error: BaseException, text: str) -> None:
     """Writes what went wrong, and what is left behind because of it."""
     for one in (text, *getattr(error, "__notes__", ())):
@@ -431,15 +438,9 @@ def main() -> int:
             return code
         finally:
             sys.stdout.flush()
-    except UsageError as error:
+    except (StopError, Stopped) as error:
         complain(error, str(error))
-        return WRONG_USAGE
-    except StopError as error:
-        complain(error, str(error))
-        return FAILED
-    except Stopped as stopped:
-        complain(stopped, "stopped")
-        return SIGNALLED + stopped.number
+        return code_of(error, signals)
     except OSError as error:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         if error.errno != CLOSED_PIPE:
