@@ -420,22 +420,25 @@ def add(names: list[str], name: str) -> None:
         names.append(name)
 
 
-def conjuncts(node: exp.Expr) -> Iterator[exp.Expr]:
-    node = node.unnest()
-    if isinstance(node, exp.And):
-        yield from conjuncts(node.this)
-        yield from conjuncts(node.expression)
-    else:
-        yield node
+def conjuncts(node: exp.Expr) -> list[exp.Expr]:
+    return pieces(node, exp.And)
 
 
-def disjuncts(node: exp.Expr) -> Iterator[exp.Expr]:
-    node = node.unnest()
-    if isinstance(node, exp.Or):
-        yield from disjuncts(node.this)
-        yield from disjuncts(node.expression)
-    else:
-        yield node
+def disjuncts(node: exp.Expr) -> list[exp.Expr]:
+    return pieces(node, exp.Or)
+
+
+def pieces(node: exp.Expr, kind: type[exp.Connector]) -> list[exp.Expr]:
+    """The parts of a chain, from left to right. A chain can have thousands of them."""
+    found: list[exp.Expr] = []
+    waiting = [node]
+    while waiting:
+        one = waiting.pop().unnest()
+        if isinstance(one, kind):
+            waiting += [one.expression, one.this]
+        else:
+            found.append(one)
+    return found
 
 
 def is_number(node: exp.Expr) -> bool:

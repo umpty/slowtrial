@@ -19,8 +19,8 @@ from slowtrial.lexer import code
 from slowtrial.marker import clean_up
 from slowtrial.plan import Step, explain, observe
 from slowtrial.rewrite import Rewrite, rewrites
-from slowtrial.schema import Table, load
-from slowtrial.server import Reading, Server, quote, said
+from slowtrial.schema import Table, foreign_keys, load
+from slowtrial.server import Reading, Server, named, quote, said
 
 PREFIX = "slowtrial_"
 QUICK_SECONDS = 3
@@ -112,6 +112,7 @@ class Findings:
     names: dict[NewIndex, str] = field(default_factory=dict)
     outside: list[str] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
+    kept: list[str] = field(default_factory=list)
     is_understood: bool = True
     leaves_rows: bool = False
 
@@ -123,13 +124,38 @@ class Shelf:
         self.server = server
         self.names: dict[NewIndex, str] = {}
         self.visible: set[NewIndex] = set()
+        self.kept: list[str] = []
         self.words = ("NOT IGNORED", "IGNORED") if server.is_mariadb else ("VISIBLE", "INVISIBLE")
 
-    def make(self, index: NewIndex) -> None:
-        if index not in self.names:
-            name = f"{PREFIX}{len(self.names) + 1}"
-            self.server.ask(index.create(name, f" {self.words[1]}"))
-            self.names[index] = name
+    def make(self, index: NewIndex, table: Table) -> None:
+        self._keep(index, table)
+        name = f"{PREFIX}{len(self.names) + 1}"
+        self.server.ask(index.create(name, f" {self.words[1]}"))
+        self.names[index] = name
+
+    def _keep(self, index: NewIndex, table: Table) -> None:
+        """Holds on to the index that the server made by itself for a foreign key.
+
+        The server drops it without a word when another index can take its place. One that was
+        asked for stays, so it is asked for once more: the same name and columns in one statement.
+        """
+        for columns in foreign_keys(self.server, table):
+            if index.columns[: len(columns)] != tuple(one.lower() for one in columns):
+                continue
+            [row] = self.server.ask(named("SHOW CREATE TABLE {}", table.name))
+            lines = [one.strip().rstrip(",") for one in str(row["create table"]).splitlines()]
+            for old in table.indexes:
+                if named("KEY {} ({})", old.name, columns) in lines and old.name not in self.kept:
+                    self.server.ask(
+                        named(
+                            "ALTER TABLE {} DROP INDEX {}, ADD INDEX {} ({})",
+                            table.name,
+                            old.name,
+                            old.name,
+                            columns,
+                        )
+                    )
+                    self.kept.append(old.name)
 
     def show(self, wanted: Iterable[NewIndex]) -> None:
         chosen = set(wanted)
@@ -157,6 +183,7 @@ class Trial:
         self.tables: dict[str, Table] = {}
         self.base = Variant(sql)
         self.found = Findings(self.base, [])
+        self.compared: dict[str, Result | None] = {}
 
     def run(self) -> Findings:
         try:
@@ -255,6 +282,7 @@ class Trial:
         for one in found.variants:
             self._judge(one)
         found.sizes = self.shelf.sizes()
+        found.kept = self.shelf.kept
         found.best = self._best()
         self._gaps()
 
@@ -264,7 +292,7 @@ class Trial:
             if index not in self.shelf.names:
                 self.progress(f"making index {index.shown}")
                 try:
-                    self.shelf.make(index)
+                    self.shelf.make(index, self.tables[index.table.lower()])
                 except pymysql.MySQLError as error:
                     one.verdict, one.reason = Verdict.REFUSED, said(error)
                     return
@@ -300,20 +328,30 @@ class Trial:
         first, base = one.first, self.base.first
         if first is None or base is None:
             return Result.UNKNOWN
-        if one.rewrite and (whole := without_limit(self.base.text)):
-            before, after = self._read(whole), self._read(without_limit(one.text) or one.text)
-            if before is None or after is None:
-                return Result.UNKNOWN
-            if not after.has_result_of(before):
-                return self._other(whole, before, Result.DIFFERS)
-            if not first.has_result_of(base):
-                return Result.LIMIT_DIFFERS
-        elif not first.has_result_of(base):
-            is_open = one.rewrite is None and has_limit(self.base.text)
-            return self._other(
-                self.base.text, base, Result.LIMIT_DIFFERS if is_open else Result.DIFFERS
-            )
-        return Result.SAME if first.order == base.order else self._order()
+        is_open = has_limit(self.base.text)
+        if one.rewrite:
+            if one.text not in self.compared:
+                self.compared[one.text] = self._compare_whole(one.text)
+            problem = self.compared[one.text]
+            if problem:
+                return problem
+            is_open = without_limit(self.base.text) is not None
+        if first.has_result_of(base):
+            return Result.SAME if first.order == base.order else self._order()
+        result = Result.LIMIT_DIFFERS if is_open else Result.DIFFERS
+        return self._unless_restless(self.base.text, base, result)
+
+    def _compare_whole(self, text: str) -> Result | None:
+        """Compares a rewrite without its LIMIT, and gives what is wrong with it."""
+        old, new = without_limit(self.base.text), without_limit(text)
+        if old is None or new is None:
+            return None
+        before, after = self._read(old), self._read(new)
+        if before is None or after is None:
+            return Result.UNKNOWN
+        if after.has_result_of(before):
+            return None
+        return self._unless_restless(old, before, Result.DIFFERS)
 
     def _order(self) -> Result:
         """Only an order that the query asks for is part of its result."""
@@ -321,7 +359,7 @@ class Trial:
         is_ordered = any(one.is_word("ORDER") for one in found)
         return Result.SAME_IN_OTHER_ORDER if is_ordered else Result.SAME
 
-    def _other(self, sql: str, before: Reading, result: Result) -> Result:
+    def _unless_restless(self, sql: str, before: Reading, result: Result) -> Result:
         """Asks the query as it is once more: when that differs too, nothing can be said."""
         visible = self.shelf.visible
         self.shelf.show(())

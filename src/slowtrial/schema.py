@@ -180,3 +180,16 @@ def indexes(server: Server, place: tuple[str, list[str]]) -> dict[str, list[Inde
             )
         )
     return found
+
+
+def foreign_keys(server: Server, table: Table) -> list[list[str]]:
+    """The columns of each foreign key of a table."""
+    found: dict[str, list[str]] = {}
+    for row in server.ask(
+        "SELECT constraint_name, column_name FROM information_schema.key_column_usage"
+        " WHERE table_schema = %s AND table_name = %s AND referenced_table_name IS NOT NULL"
+        " ORDER BY constraint_name, ordinal_position",
+        (server.address.schema, table.name),
+    ):
+        found.setdefault(str(row["constraint_name"]), []).append(str(row["column_name"]))
+    return list(found.values())

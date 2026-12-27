@@ -284,6 +284,18 @@ def test_a_strange_name_cannot_deceive(shop: Lab) -> None:
         shop.ask(f"DROP TABLE `{name}`")
 
 
+def test_the_index_of_a_foreign_key_survives(shop: Lab) -> None:
+    """The server drops the index that it made itself when another one can take its place."""
+    found = shop.why("SELECT id FROM payments WHERE customer_id = 1 AND amount = 5")
+    assert best(found)["indexes"][0]["columns"] == ["customer_id", "amount"]
+    assert found["double_indexes"] == ["customer_id"]
+    assert any("customer_id" in one for one in found["notes"])
+    shop.reset()
+    again = shop.why("SELECT id FROM payments WHERE customer_id = 1 AND amount = 5")
+    assert again["best"] is not None
+    shop.reset()
+
+
 def test_what_a_killed_run_left_is_removed(shop: Lab) -> None:
     shop.ask(
         "CREATE INDEX slowtrial_1 ON orders (total)",

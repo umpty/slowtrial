@@ -239,7 +239,9 @@ def without_locks(sql: str) -> tuple[str, bool]:
     found = code(sql)
     spans: list[tuple[int, int]] = []
     for place, token in enumerate(found):
-        words = [one.text.upper() if one.kind is Kind.WORD else "" for one in found[place:]]
+        words = [
+            one.text.upper() if one.kind is Kind.WORD else "" for one in found[place : place + 4]
+        ]
         length = 0
         if words[:2] in (["FOR", "UPDATE"], ["FOR", "SHARE"]):
             length = 2

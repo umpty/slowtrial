@@ -50,5 +50,13 @@ FROM (SELECT a.d + 10 * b.d + 100 * c.d + 1000 * e.d + 10000 * f.d + 100000 * g.
     FROM digits a, digits b, digits c, digits e, digits f, digits g WHERE g.d < 2) numbers
 ORDER BY n;
 INSERT INTO codes VALUES ('paid', 'Paid'), ('sent', 'Sent'), ('open', 'Open');
+CREATE TABLE payments (
+    id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    customer_id INT NOT NULL,
+    amount INT NOT NULL,
+    FOREIGN KEY (customer_id) REFERENCES customers (id)
+) ENGINE = InnoDB;
+INSERT INTO payments (customer_id, amount)
+SELECT customer_id, id % 1000 FROM orders WHERE id <= 60000 AND customer_id <= 10000;
 CREATE VIEW open_orders AS SELECT * FROM orders WHERE status = 'open';
 ANALYZE TABLE customers, orders, codes;

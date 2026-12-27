@@ -38,7 +38,8 @@ def lines(
         yield "Would try"
         for number, one in enumerate(found.variants):
             yield f"  {label(number)}  {clean(what(one))}"
-            yield from (f"     {line}" for line in text_lines(one, shows_values=shows_values))
+            if not one.idea:
+                yield from (f"     {line}" for line in text_lines(one, shows_values=shows_values))
     else:
         yield "Nothing to try: no index or rewrite is known that fits"
     yield from best_lines(found, shows_values=shows_values)
@@ -184,6 +185,11 @@ def notes_on(found: Findings, tables: dict[str, Table]) -> list[str]:
     ]
     if hidden:
         notes.append(f"hidden from the server, and so not used: {', '.join(hidden)}")
+    if found.kept:
+        notes.append(
+            f"made again with the same name, because the server drops it for the new one: "
+            f"index {', '.join(found.kept)}"
+        )
     if any(one.verdict is Verdict.LESS_TIME_ONLY for one in found.variants):
         notes.append("less time without less reading is not called a gain")
     return notes

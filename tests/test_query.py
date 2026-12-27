@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from slowtrial.errors import UsageError
@@ -99,3 +101,9 @@ def test_a_word_in_a_string_or_a_name_is_no_reason_to_refuse() -> None:
 def test_finds_functions_and_variables() -> None:
     assert functions("select Now(), `odd`(1), count (*) from t") == {"now", "odd", "count"}
     assert variables("select @a, @b := 1, @@version, @c") == {"@a", "@c"}
+
+
+def test_a_long_query_is_read_in_no_time() -> None:
+    started = time.process_time()
+    read(" or ".join(["select * from t where a = 1", *(f"a = {one}" for one in range(50_000))]))
+    assert time.process_time() - started < 20
