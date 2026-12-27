@@ -20,6 +20,7 @@ from slowtrial.query import Query
 from slowtrial.report import lines
 from slowtrial.schema import Part
 from slowtrial.server import Reading, Row, Server
+from slowtrial.signals import Signals, Stopped
 from slowtrial.trial import Options, Result, Trial, Verdict, is_rounding
 
 QUERY = "SELECT id FROM orders WHERE customer_id = 5"
@@ -105,7 +106,9 @@ def tried(
 ) -> tuple[Trial, Scripted]:
     scripted = Scripted(answer)
     scripted.stuck = {stuck}
-    trial = Trial(cast(Server, scripted), sql, options or Options(runs=5), lambda _: None)
+    trial = Trial(
+        cast(Server, scripted), sql, options or Options(runs=5), lambda _: None, Signals()
+    )
     trial.tables = shop()
     trial.run()
     return trial, scripted
@@ -247,7 +250,7 @@ def test_what_is_made_is_removed_when_something_goes_wrong() -> None:
         return WHOLE
 
     scripted = Scripted(answer)
-    trial = Trial(cast(Server, scripted), QUERY, Options(), lambda _: None)
+    trial = Trial(cast(Server, scripted), QUERY, Options(), lambda _: None, Signals())
     trial.tables = shop()
     with pytest.raises(StopError):
         trial.run()
@@ -321,3 +324,42 @@ def test_only_the_last_digits_of_floating_point_are_rounding(
     kinds: list[int], rows: list[tuple[bytes | None, ...]], *, is_same: bool
 ) -> None:
     assert is_rounding((kinds, list(ROWS)), (kinds, rows)) is is_same
+
+
+def test_a_signal_waits_until_everything_is_removed() -> None:
+    signals = Signals()
+
+    class Interrupted(Scripted):
+        def ask(self, sql: str, values: object = ()) -> list[Row]:
+            if sql.startswith("DROP INDEX"):
+                signals.receive(15)
+            return super().ask(sql, values)
+
+    scripted = Interrupted(lambda _, seen: FEW if seen else WHOLE)
+    query = "SELECT total FROM orders WHERE customer_id = 5"
+    trial = Trial(cast(Server, scripted), query, Options(runs=5), lambda _: None, signals)
+    trial.tables = shop()
+    with pytest.raises(Stopped) as stopped:
+        trial.run()
+    assert stopped.value.number == 15
+    assert len([one for one in scripted.said if one.startswith("DROP INDEX")]) == 2
+    assert scripted.indexes == {}
+
+
+def test_a_signal_in_the_work_ends_it_at_once() -> None:
+    signals = Signals()
+    ran: list[frozenset[str]] = []
+
+    def answer(_: str, seen: frozenset[str]) -> Reading:
+        ran.append(seen)
+        if seen:
+            signals.receive(2)
+        return FEW if seen else WHOLE
+
+    scripted = Scripted(answer)
+    trial = Trial(cast(Server, scripted), QUERY, Options(), lambda _: None, signals)
+    trial.tables = shop()
+    with pytest.raises(Stopped):
+        trial.run()
+    assert len([one for one in ran if one]) == 1
+    assert scripted.indexes == {}

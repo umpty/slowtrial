@@ -3,7 +3,7 @@ import time
 import pytest
 
 from slowtrial.errors import UsageError
-from slowtrial.query import calls, clash, lists, names, read, variables
+from slowtrial.query import calls, clash, names, read, variables
 
 
 @pytest.mark.parametrize(
@@ -127,12 +127,11 @@ def test_a_space_that_only_looks_like_one_is_part_of_a_name() -> None:
     assert calls("select x\u00a0(1)") == {("", "x\u00a0")}
 
 
-def test_names_with_columns_are_no_functions() -> None:
-    sql = (
-        "with recursive q (a) as (select f(1)), `r` (b, c) as (select 1)"
-        " select * from (select 1) d (x)"
-    )
-    assert lists(sql) == {"q", "r", "d"}
+def test_a_part_of_with_is_no_call_where_it_is_named_and_is_one_elsewhere() -> None:
+    parts = "with recursive q (a) as (select f(1)), `r` (b, c) as (select 1)"
+    words = {("", "as"), ("", "f")}
+    assert calls(f"{parts} select 1") == words
+    assert calls(f"{parts} select q (1), r(2)") == words | {("", "q"), ("", "r")}
 
 
 @pytest.mark.parametrize(

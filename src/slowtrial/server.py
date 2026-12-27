@@ -178,6 +178,9 @@ class Server:
             worker = self._worker = self._connect(DictCursor)
             with worker.cursor() as cursor:
                 cursor.execute(f"SET SESSION lock_wait_timeout = {LOCK_SECONDS}")
+                with suppress(pymysql.MySQLError):
+                    # A replica that is away now would carry all of it out when it comes back.
+                    cursor.execute("SET SESSION sql_log_bin = 0")
                 cursor.execute("SELECT CONNECTION_ID() AS id")
                 self._worker_id = int((cursor.fetchone() or {})["id"])
         return self._worker

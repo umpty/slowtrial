@@ -20,8 +20,9 @@ from slowtrial.lexer import code
 from slowtrial.marker import clean_up
 from slowtrial.plan import Step, explain, observe
 from slowtrial.rewrite import Rewrite, rewrites
-from slowtrial.schema import Table, foreign_keys, load
+from slowtrial.schema import ENGINES, Table, foreign_keys, load
 from slowtrial.server import Reading, Server, named, quote, said
+from slowtrial.signals import Signals
 
 PREFIX = "slowtrial_"
 QUICK_SECONDS = 3
@@ -128,8 +129,9 @@ class Findings:
 class Shelf:
     """The indexes that are made for this run. Each is hidden until it is its turn."""
 
-    def __init__(self, server: Server) -> None:
+    def __init__(self, server: Server, made: list[str]) -> None:
         self.server = server
+        self.made = made
         self.names: dict[NewIndex, str] = {}
         self.visible: set[NewIndex] = set()
         self.kept: list[str] = []
@@ -138,6 +140,7 @@ class Shelf:
     def make(self, index: NewIndex, table: Table) -> None:
         self._keep(index, table)
         name = f"{PREFIX}{len(self.names) + 1}"
+        self.made.append(f"index {name} on {index.table}")
         self.server.ask(index.create(name, f" {self.words[1]}"))
         self.names[index] = name
 
@@ -182,12 +185,18 @@ class Shelf:
 
 class Trial:
     def __init__(
-        self, server: Server, sql: str, options: Options, progress: Callable[[str], None]
+        self,
+        server: Server,
+        sql: str,
+        options: Options,
+        progress: Callable[[str], None],
+        signals: Signals,
     ) -> None:
+        self.signals = signals
         self.server = server
         self.options = options
         self.progress = progress
-        self.shelf = Shelf(server)
+        self.shelf = Shelf(server, signals.made)
         self.tables: dict[str, Table] = {}
         self.base = Variant(sql)
         self.found = Findings(self.base, [])
@@ -209,13 +218,15 @@ class Trial:
     @contextmanager
     def _cleaning(self) -> Iterator[None]:
         """Removes what was made. What stays is a gap, or a note on the error that is under way."""
-        try:
-            yield
-        except BaseException as error:
-            for one in self._clean():
-                error.add_note(one)
-            raise
-        self.found.stays += self._clean()
+        with self.signals.held():
+            try:
+                with self.signals.let_in():
+                    yield
+            except BaseException as error:
+                for one in self._clean():
+                    error.add_note(one)
+                raise
+            self.found.stays += self._clean()
 
     def _clean(self) -> list[str]:
         self.progress("cleaning up")
@@ -226,6 +237,7 @@ class Trial:
             why = said(error) if isinstance(error, pymysql.MySQLError) else str(error)
             made = f"the table {price.SCRATCH} and every index {PREFIX}..."
             return [f"what was made may still be there ({why}): the next run removes {made}"]
+        self.signals.made.clear()
         return left
 
     def _facts(self, sql: str) -> Facts:
@@ -267,6 +279,8 @@ class Trial:
             table = self.tables.get(index.table.lower())
         if table is None or table.is_view:
             raise StopError(f"there is no table {index.table} in the copy")
+        if table.engine.lower() not in ENGINES:
+            raise StopError(f"{table.name} has the engine {table.engine}, which gets no index here")
         for part in index.parts:
             if table.column(part.column) is None:
                 raise StopError(f"{table.name} has no column {part.column}")
@@ -547,6 +561,7 @@ class Trial:
             found.names[index] = index.name(one.name for one in table.indexes)
         for name, new in by_table.items():
             self.progress(f"measuring what the index costs on {name}")
+            self.signals.made.append(f"table {price.SCRATCH}")
             measured = price.measure(self.server, self.tables[name], new)
             if isinstance(measured, str):
                 found.gaps.append(f"the price of writing was not measured: {measured}")

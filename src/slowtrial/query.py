@@ -227,11 +227,14 @@ def line_of(sql: str, token: Token) -> int:
 
 
 def calls(sql: str) -> set[tuple[str, str]]:
-    """The names with a bracket behind them, in lower case, each with the name before its dot."""
+    """The names with a bracket behind them, in lower case, each with the name before its dot.
+
+    The name of a part in WITH q (a) AS (...) is no call there, and is one everywhere else.
+    """
     found = code(sql)
     called: set[tuple[str, str]] = set()
     for place, (one, after) in enumerate(pairwise(found)):
-        if after.text != "(" or one.kind not in {Kind.WORD, Kind.NAME}:
+        if after.text != "(" or one.kind not in {Kind.WORD, Kind.NAME} or is_part(found, place):
             continue
         owner = ""
         if place > 1 and found[place - 1].text == ".":
@@ -240,22 +243,12 @@ def calls(sql: str) -> set[tuple[str, str]]:
     return called
 
 
-def lists(sql: str) -> set[str]:
-    """The names with columns in brackets behind them, such as q in WITH q (a) AS (...)."""
-    found = code(sql)
-    named: set[str] = set()
-    for place, (one, after) in enumerate(pairwise(found)):
-        if after.text != "(" or one.kind not in {Kind.WORD, Kind.NAME}:
-            continue
-        before = found[place - 1] if place else None
-        end = closing(found, place + 1)
-        if one.is_word("AS"):
-            continue
-        is_alias = before is not None and (before.text == ")" or before.is_word("AS"))
-        is_part = [each.text.upper() for each in found[end + 1 : end + 3]] == ["AS", "("]
-        if is_alias or is_part:
-            named.add(bare(one.text).lower())
-    return named
+def is_part(found: list[Token], place: int) -> bool:
+    before = found[place - 1] if place else None
+    if before is None or not (before.is_word("WITH", "RECURSIVE") or before.text == ","):
+        return False
+    end = closing(found, place + 1)
+    return [one.text.upper() for one in found[end + 1 : end + 3]] == ["AS", "("]
 
 
 def closing(found: list[Token], start: int) -> int:

@@ -9,14 +9,17 @@ import pymysql
 
 from slowtrial.address import is_here
 from slowtrial.errors import StopError
+from slowtrial.rights import Unknown, refusal
 from slowtrial.server import Row, Server, named, number_of, said
 
 MARKER = "slowtrial_copy"
 NO_TABLE = 1146
 SYNTAX = 1064
+FORBIDDEN = {1044, 1142, 1227}
 DUMPS = {"binlog dump", "binlog dump gtid"}
 SYSTEM = {"mysql", "sys", "information_schema", "performance_schema"}
 YES = {1, "1", "ON", "YES", "DEFAULT"}
+NO = {None, 0, "0", "OFF"}
 
 
 @dataclass(slots=True)
@@ -24,7 +27,7 @@ class Surroundings:
     """What tells a copy from a server that others depend on."""
 
     refusals: list[str] = field(default_factory=list)
-    unknown: list[str] = field(default_factory=list)
+    unknown: list[Unknown] = field(default_factory=list)
     others: int = 0
     bytes: int = 0
 
@@ -33,7 +36,7 @@ def look_around(server: Server) -> Surroundings:
     found = Surroundings()
     if server.address.schema.lower() in SYSTEM:
         found.refusals.append(f"{server.address.schema} belongs to the server itself")
-    if server.variable("read_only") in YES:
+    if server.variable("read_only") not in NO:
         found.refusals.append("the server is read only, as a replica is")
     for check in (find_cluster, find_group, find_source, find_replicas):
         check(server, found)
@@ -66,7 +69,7 @@ def find_group(server: Server, found: Surroundings) -> None:
         return
     what = "whether the server is in a replication group"
     if server.variable("performance_schema") not in YES:
-        found.unknown.append(f"{what}: performance_schema is off")
+        found.unknown.append(Unknown(f"{what}, because performance_schema is off"))
         return
     try:
         members = server.ask(
@@ -74,7 +77,9 @@ def find_group(server: Server, found: Surroundings) -> None:
             " WHERE member_id <> ''"
         )
     except pymysql.MySQLError as error:
-        found.unknown.append(f"{what}, which needs SELECT on performance_schema: {said(error)}")
+        if number_of(error) not in FORBIDDEN:
+            raise
+        found.unknown.append(Unknown(what, "SELECT", "performance_schema.*"))
         return
     if any(one["member_state"] != "OFFLINE" for one in members):
         found.refusals.append("the server is part of a replication group")
@@ -90,10 +95,10 @@ def find_source(server: Server, found: Surroundings) -> None:
         except pymysql.MySQLError as error:
             if number_of(error) == SYNTAX and one != words[-1]:
                 continue
+            if number_of(error) not in FORBIDDEN:
+                raise
             privilege = "REPLICA MONITOR" if server.is_mariadb else "REPLICATION CLIENT"
-            found.unknown.append(
-                f"whether the server is a replica, which needs {privilege}: {said(error)}"
-            )
+            found.unknown.append(Unknown("whether the server is a replica", privilege))
         return
 
 
@@ -103,9 +108,7 @@ def find_replicas(server: Server, found: Surroundings) -> None:
     if any(str(one["command"]).lower() in DUMPS for one in sessions):
         found.refusals.append("other servers replicate from this one")
     if not sees_all(server):
-        found.unknown.append(
-            "whether other servers replicate from this one, which needs the PROCESS privilege"
-        )
+        found.unknown.append(Unknown("whether other servers replicate from this one", "PROCESS"))
 
 
 def is_other(session: Row, server: Server) -> bool:
@@ -127,10 +130,7 @@ def alone(server: Server, *, allows_unknown: bool) -> Surroundings:
     if found.refusals:
         raise StopError(f"nothing is changed here: {'; '.join(found.refusals)}")
     if found.unknown and not allows_unknown:
-        raise StopError(
-            f"not known {'; not known '.join(found.unknown)}. Give the privilege, "
-            "or say with --allow-unknown that this server stands alone"
-        )
+        raise StopError(refusal(server, found.unknown))
     return found
 
 
@@ -148,7 +148,7 @@ def identity(server: Server) -> str:
 
 
 def birth(server: Server) -> int:
-    """When the table of the mark was made here. A backup that is loaded makes it anew."""
+    """When the table of the mark was made here. A dump that is loaded makes it anew."""
     made = server.value(
         "SELECT UNIX_TIMESTAMP(create_time) FROM information_schema.tables"
         " WHERE table_schema = %s AND table_name = %s",
@@ -191,7 +191,7 @@ def require(server: Server) -> None:
     mark = {"id": 1, "made_for": identity(server), "made_in": schema, "born": birth(server)}
     if rows != [mark]:
         raise StopError(
-            f"{schema} was marked as a copy on another server or before a backup was loaded: {how}"
+            f"{schema} was marked as a copy on another server or before a dump was loaded: {how}"
         )
 
 
