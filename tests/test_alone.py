@@ -1,6 +1,7 @@
 """Servers that do not stand alone, each a real one."""
 
 import subprocess
+import time
 from collections.abc import Iterator
 
 import pytest
@@ -52,12 +53,14 @@ def test_a_member_of_a_replication_group_is_refused(image: str) -> None:
         lab.ask(
             f"SET GLOBAL group_replication_group_name = '{GROUP}'",
             "SET GLOBAL group_replication_local_address = '127.0.0.1:33061'",
+            "SET GLOBAL group_replication_communication_stack = 'XCOM'",
             "SET GLOBAL group_replication_bootstrap_group = ON",
             "START GROUP_REPLICATION",
-            "SET GLOBAL sql_generate_invisible_primary_key = ON"
-            if lab.number >= (8, 4)
-            else "DO 0",
         )
+        while lab.ask("SELECT @@GLOBAL.super_read_only")[0][0]:
+            time.sleep(0.2)
+        if lab.number >= (8, 4):
+            lab.ask("SET GLOBAL sql_generate_invisible_primary_key = ON")
         code, said = tried(lab)
         assert (code, "part of a replication group" in said) == (1, True), said
         assert tried(lab, "--allow-unknown")[0] == 1

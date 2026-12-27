@@ -47,9 +47,13 @@ def look_around(server: Server) -> Surroundings:
 
 
 def find_cluster(server: Server, found: Surroundings) -> None:
-    """Galera, also when it is switched off for a moment, and NDB."""
-    provider = str(server.variable("wsrep_provider") or "none")
-    if server.variable("wsrep_on") in YES or provider.lower() != "none":
+    """Galera, also when it is switched off for new sessions, and NDB.
+
+    A provider alone says nothing: MariaDB from 12.3 names one that is not in use.
+    """
+    rows = server.ask("SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status'")
+    states = {str(row["value"]) for row in rows}
+    if server.variable("wsrep_on") in YES or states - {"", "Disconnected"}:
         found.refusals.append("the server is part of a Galera cluster")
     engines = server.ask("SELECT engine, support FROM information_schema.engines")
     if any(str(one["engine"]).lower() == "ndbcluster" and one["support"] in YES for one in engines):
@@ -131,8 +135,12 @@ def alone(server: Server, *, allows_unknown: bool) -> Surroundings:
 
 
 def identity(server: Server) -> str:
-    """What this server is called and where it was reached."""
-    names = ("server_uuid", "server_uid", "hostname", "port", "datadir")
+    """What this server is called and where it was reached.
+
+    The server_uid of MariaDB is left out. It is made of the network address, which two servers
+    can share and which can be another one after a restart.
+    """
+    names = ("server_uuid", "hostname", "port", "datadir")
     address = server.address
     is_near = not address.is_encrypted and is_here(server.host, address)
     where = "" if is_near else address.where

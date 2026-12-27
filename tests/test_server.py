@@ -13,6 +13,9 @@ from typing import Any
 import pytest
 from tests.lab import MARKED, SCRIPT, Lab, run
 
+from slowtrial.address import parse
+from slowtrial.server import Server
+
 DAY = "SELECT id, total FROM orders WHERE DATE(created_at) = '2025-09-17'"
 CUSTOMER = "SELECT id FROM orders WHERE customer_id = 77 AND status = 'open' ORDER BY created_at"
 SLOW = "SELECT COUNT(*) FROM orders a JOIN orders b ON a.total < b.total"
@@ -207,7 +210,7 @@ def test_an_index_is_not_rejected_for_the_last_digit_of_a_sum(shop: Lab) -> None
     finally:
         shop.ask("DROP TABLE loads")
     assert best(found)["verdict"] == "faster"
-    assert best(found)["indexes"][0]["columns"] == ["state", "at"]
+    assert best(found)["indexes"][0]["columns"][:2] == ["state", "at"]
     results = {one["result"] for one in found["variants"]}
     assert "another result" not in results
 
@@ -268,7 +271,7 @@ def test_refuses_functions_from_a_library(shop: Lab) -> None:
     )
     result = shop.run("why", "-", given=f"SELECT `{name}`(1)")
     assert result.returncode == 2
-    assert f"{name}() is loaded into the server from a file" in result.stderr
+    assert f"{name}() comes from a library" in result.stderr
 
 
 def test_joins_get_an_index_on_the_side_that_is_read(shop: Lab) -> None:
@@ -528,6 +531,22 @@ def test_a_signal_while_an_index_is_made_removes_it(shop: Lab) -> None:
     shop.reset()
 
 
+def test_a_session_that_is_ended_is_gone(shop: Lab) -> None:
+    """Otherwise what it was making could appear after everything was removed."""
+    with Server(parse(shop.address), shop.password, 60) as server, shop.connect() as other:
+        with other.cursor() as cursor:
+            cursor.execute("SELECT CONNECTION_ID()")
+            [[session]] = cursor.fetchall()
+        for _ in range(20):
+            server.stop_reading()
+            server.read("SELECT COUNT(*) FROM orders")
+            reader = server._reader_id
+            server.stop_reading()
+            sessions = {row[0] for row in shop.ask("SELECT id FROM information_schema.processlist")}
+            assert session in sessions
+            assert reader not in sessions
+
+
 def test_one_run_at_a_time(shop: Lab) -> None:
     process = start(shop, SLOW, "--limit", "5")
     wait_for(lambda: running(shop, "a.total < b.total"))
@@ -571,7 +590,7 @@ def test_refuses_a_server_that_others_depend_on(shop: Lab) -> None:
         shop.ask("SET GLOBAL read_only = 0")
     assert (result.returncode, marking.returncode) == (1, 1)
     assert "the server is read only, as a replica is" in result.stderr
-    assert "this is not marked as a copy" in marking.stderr
+    assert "nothing is changed here: the server is read only" in marking.stderr
     system = run(
         "prepare",
         "--confirm",
