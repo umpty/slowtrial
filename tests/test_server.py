@@ -212,7 +212,7 @@ def test_an_index_is_not_rejected_for_the_last_digit_of_a_sum(shop: Lab) -> None
     assert best(found)["verdict"] == "faster"
     assert best(found)["indexes"][0]["columns"][:2] == ["state", "at"]
     results = {one["result"] for one in found["variants"]}
-    assert "another result" not in results
+    assert results <= {"same result", "same result, rounded otherwise in the last digits", None}
 
 
 @contextmanager
@@ -260,6 +260,26 @@ def indexes_of(shop: Lab) -> list[Any]:
 def test_another_database_in_the_log_is_named(shop: Lab) -> None:
     found = shop.why("USE other; SELECT 1", "--dry-run")
     assert "USE other is left out: it runs in shop" in found["notes"]
+
+
+def test_refuses_a_table_on_another_server(shop: Lab) -> None:
+    if not shop.is_mariadb:
+        pytest.skip("MySQL has to be started with it")
+    shop.ask("INSTALL SONAME 'ha_federatedx'")
+    try:
+        shop.ask(
+            "CREATE TABLE far ENGINE = FEDERATED"
+            f" CONNECTION = 'mysql://root:{shop.password}@127.0.0.1:3306/shop/digits'",
+            "CREATE VIEW near AS SELECT * FROM far",
+        )
+        for query in ("SELECT * FROM far", "SELECT * FROM near"):
+            result = shop.run("why", "--dry-run", "-", given=query)
+            assert result.returncode == 1
+            assert "shop.far is a table on another server" in result.stderr
+            assert shop.password not in result.stderr
+    finally:
+        shop.ask("DROP VIEW IF EXISTS near", "DROP TABLE IF EXISTS far")
+        shop.ask("UNINSTALL SONAME 'ha_federatedx'")
 
 
 def test_refuses_functions_from_a_library(shop: Lab) -> None:
