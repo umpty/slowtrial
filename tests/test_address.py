@@ -1,4 +1,5 @@
 import socket
+import ssl
 
 import pytest
 
@@ -64,5 +65,6 @@ def test_encryption_checks_the_server() -> None:
     context = encryption(parse("mysqls://root@db/shop"))
     assert context is not None
     assert context.check_hostname
+    assert context.verify_mode is ssl.CERT_REQUIRED
     with pytest.raises(StopError, match="holds no certificates"):
         encryption(parse("mysqls://root@db/shop?ca=/nowhere.pem"))

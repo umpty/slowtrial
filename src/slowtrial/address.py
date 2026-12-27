@@ -92,6 +92,10 @@ def encryption(address: Address) -> ssl.SSLContext | None:
     if not address.is_encrypted:
         return None
     try:
-        return ssl.create_default_context(cafile=address.authority or None)
+        context = ssl.create_default_context(cafile=address.authority or None)
     except OSError:
         raise StopError(f"{Path(address.authority)} holds no certificates") from None
+    if address.authority:
+        # Certificates that people make themselves often miss a field that is only strict form.
+        context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return context

@@ -34,6 +34,7 @@ READING_MODES = {
     "PIPES_AS_CONCAT",
     "POSTGRESQL",
 }
+CLIENT = range(2000, 3000)
 TOO_LONG = {1317, 1969, 3024}
 LOST = {2006, 2013, 2055}
 DENIED = 1045
@@ -62,7 +63,7 @@ def said(error: pymysql.MySQLError) -> str:
     if len(error.args) <= 1:
         return str(error.args[0]) if error.args else "the connection is gone"
     code, message = error.args[0], str(error.args[1])
-    if code not in NAMING:
+    if code not in NAMING and code not in CLIENT:
         message = re.sub(r"'.*'", "'?'", message, flags=re.DOTALL)
         message = re.sub(r'".*"', '"?"', message, flags=re.DOTALL)
     return f"{message} ({code})"
