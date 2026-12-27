@@ -1,7 +1,6 @@
 """Decides whether a database is a copy that may be changed."""
 
 import re
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import blake2b
 
@@ -233,14 +232,11 @@ def leftovers(server: Server, table: str, prefix: str) -> list[Leftover]:
     return found
 
 
-def clean_up(
-    server: Server, table: str, prefix: str, tell: Callable[[str], None] = lambda _: None
-) -> tuple[list[str], list[str]]:
+def clean_up(server: Server, table: str, prefix: str) -> tuple[list[str], list[str]]:
     """Removes what a run made. Looks again, and gives what went and what is still there."""
     before = leftovers(server, table, prefix)
     problems: dict[str, str] = {}
     for one in before:
-        tell(f"removing {one.text}")
         try:
             server.ask(one.removal)
         except pymysql.MySQLError as error:

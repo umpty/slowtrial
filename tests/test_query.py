@@ -134,6 +134,14 @@ def test_a_part_of_with_is_no_call_where_it_is_named_and_is_one_elsewhere() -> N
     assert calls(f"{parts} select q (1), r(2)") == words | {("", "q"), ("", "r")}
 
 
+def test_a_sign_that_turns_into_a_plain_letter_makes_no_known_name() -> None:
+    """The sign for kelvin is a k in lower case, and the long s is an S in capitals."""
+    assert calls("select \u212ax(1), \u212at.f(1)") == {("", "\u212ax"), ("\u212at", "f")}
+    assert calls("with q (a) a\u017f (select 1) select 1") >= {("", "q")}
+    with pytest.raises(UsageError):
+        read("\u017felect 1")
+
+
 @pytest.mark.parametrize(
     ("sql", "modes", "word"),
     [

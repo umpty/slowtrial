@@ -139,6 +139,7 @@ def test_refuses_stored_functions_also_when_only_explaining(shop: Lab) -> None:
             "SELECT id FROM orders WHERE id = s\u00e8tting()",
             "SELECT id FROM orders WHERE id = `SETT\u00cfNG`()",
             "SELECT id FROM orders WHERE id = `setting `()",
+            "SELECT id FROM orders WHERE id = \u212aelvin()",
         ):
             for arguments in (["--dry-run"], ["--dry-run", "--run-functions"]):
                 result = shop.run("why", *arguments, "-", given=query)
@@ -299,11 +300,34 @@ def test_leaves_tables_of_other_engines_alone(shop: Lab) -> None:
 
 
 def test_nothing_goes_into_the_log_for_replicas(shop: Lab) -> None:
-    if shop.is_mariadb:
-        pytest.skip("MariaDB keeps no such log here")
     before = shop.ask("SHOW BINARY LOGS")
     assert best(shop.why(CUSTOMER))["indexes"]
     assert shop.ask("SHOW BINARY LOGS") == before
+
+
+def test_says_it_when_the_log_for_replicas_cannot_be_switched_off(shop: Lab) -> None:
+    shop.ask(
+        "CREATE USER narrow IDENTIFIED BY 'narrow-password'",
+        "GRANT ALL ON shop.* TO narrow",
+        f"GRANT PROCESS, {'REPLICA MONITOR' if shop.is_mariadb else 'REPLICATION CLIENT'}"
+        " ON *.* TO narrow",
+    )
+    settings = {
+        "SLOWTRIAL_COPY": shop.address.replace("root@", "narrow@"),
+        "SLOWTRIAL_PASSWORD": "narrow-password",
+    }
+    try:
+        told = run("why", "-", given="SELECT 1", settings=settings)
+        [grant] = re.findall(r"every index .+ log too: (GRANT .+?);", told.stdout)
+        assert (
+            "binary log"
+            not in run("why", "--dry-run", "-", given="SELECT 1", settings=settings).stdout
+        )
+        shop.ask(grant)
+        assert "binary log" not in run("why", "-", given="SELECT 1", settings=settings).stdout
+    finally:
+        shop.ask("DROP USER narrow")
+    assert "binary log" not in shop.run("why", "-", given="SELECT 1").stdout
 
 
 def test_refuses_a_table_on_another_server(shop: Lab) -> None:

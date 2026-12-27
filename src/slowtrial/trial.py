@@ -4,7 +4,7 @@ import math
 import re
 import statistics
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from itertools import combinations, product
@@ -229,10 +229,11 @@ class Trial:
             self.found.stays += self._clean()
 
     def _clean(self) -> list[str]:
-        self.progress("cleaning up")
+        with suppress(OSError, ValueError):
+            self.progress("cleaning up")
         self.server.stop_reading()
         try:
-            _, left = clean_up(self.server, price.SCRATCH, PREFIX, self.progress)
+            _, left = clean_up(self.server, price.SCRATCH, PREFIX)
         except (StopError, pymysql.MySQLError) as error:
             why = said(error) if isinstance(error, pymysql.MySQLError) else str(error)
             made = f"the table {price.SCRATCH} and every index {PREFIX}..."

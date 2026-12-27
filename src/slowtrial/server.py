@@ -97,6 +97,7 @@ class Server:
         self._reader: pymysql.Connection[SSCursor] | None = None
         self._reader_id = 0
         self._worker_id = 0
+        self.is_logged = False
         self.version = str(self.value("SELECT VERSION()"))
         self.is_mariadb = "mariadb" in self.version.lower()
         self.kind = "MariaDB" if self.is_mariadb else "MySQL"
@@ -178,9 +179,11 @@ class Server:
             worker = self._worker = self._connect(DictCursor)
             with worker.cursor() as cursor:
                 cursor.execute(f"SET SESSION lock_wait_timeout = {LOCK_SECONDS}")
-                with suppress(pymysql.MySQLError):
+                try:
                     # A replica that is away now would carry all of it out when it comes back.
                     cursor.execute("SET SESSION sql_log_bin = 0")
+                except pymysql.MySQLError:
+                    self.is_logged = True
                 cursor.execute("SELECT CONNECTION_ID() AS id")
                 self._worker_id = int((cursor.fetchone() or {})["id"])
         return self._worker

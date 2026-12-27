@@ -1,9 +1,6 @@
 name: prove
 
 on:
-  pull_request:
-    types: [ready_for_review]
-    paths: ["**.py", "tests/shop.sql", "uv.lock", ".github/workflows/prove.yml"]
   schedule:
     - cron: "41 4 * * 3"
   workflow_dispatch:
@@ -13,7 +10,7 @@ permissions:
 
 concurrency:
   group: prove-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   server:
@@ -43,7 +40,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
-      - run: uv run pytest --no-cov tests/test_server.py tests/test_alone.py
+      - run: uv run pytest --no-cov tests/test_server.py tests/test_alone.py tests/test_terminal.py
         env:
           SLOWTRIAL_IMAGES: ${{ matrix.image }}
       - run: make prove IMAGE="$IMAGE" SEED="$SEED"

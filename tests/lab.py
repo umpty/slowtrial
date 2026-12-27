@@ -70,7 +70,7 @@ class Lab:
     def __enter__(self) -> Self:
         self.container = docker(
             *["run", "--detach", "--label", "slowtrial-test", "--cpus", "3"],
-            *["--memory", "2g", "--publish", "127.0.0.1::3306"],
+            *["--memory", "2g", "--pids-limit", "500", "--publish", "127.0.0.1::3306"],
             *["--env", f"MYSQL_ROOT_PASSWORD={self.password}", "--env", "MYSQL_DATABASE=shop"],
             *self.options,
             *["--entrypoint", "sh", self.image, "-c"],
@@ -78,6 +78,7 @@ class Lab:
             *[
                 "sh",
                 "mariadbd" if self.is_mariadb else "mysqld",
+                "--log-bin",
                 "--log-bin-trust-function-creators",
             ],
             *self.settings,

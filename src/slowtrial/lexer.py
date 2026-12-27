@@ -25,6 +25,20 @@ class Kind(Enum):
     BROKEN = auto()
 
 
+def folded(name: str) -> str:
+    """A name in lower case, when it is plain.
+
+    Python has signs outside of ASCII whose other case is a plain letter, such as that of kelvin.
+    The server does not, so such a name stays as it is and never becomes a known one.
+    """
+    return name.lower() if name.isascii() else name
+
+
+def capital(word: str) -> str:
+    """A word in capitals, when it is plain."""
+    return word.upper() if word.isascii() else word
+
+
 @dataclass(frozen=True, slots=True)
 class Token:
     kind: Kind
@@ -36,7 +50,7 @@ class Token:
         return self.start + len(self.text)
 
     def is_word(self, *words: str) -> bool:
-        return self.kind is Kind.WORD and self.text.upper() in words
+        return self.kind is Kind.WORD and capital(self.text) in words
 
 
 # A name goes on through every character outside of ASCII, also a space that only looks like one.
