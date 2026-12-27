@@ -13,7 +13,7 @@ uv tool install git+https://github.com/umpty/slowtrial@release
 uv tool upgrade slowtrial
 ```
 
-[uv](https://docs.astral.sh/uv/) 0.14 or newer brings the right Python with it.
+[uv](https://docs.astral.sh/uv/) 0.13.7 or newer brings the right Python with it.
 
 ## Usage
 
@@ -98,11 +98,11 @@ slowtrial why --json query.sql
 
 ### What makes it safe
 
-- It works only in a database that `prepare` marked as a copy. The mark holds for this one server at this address. When a backup with the mark in it is loaded, there or elsewhere, `prepare` has to be run again.
-- A replica, a server with connected replicas, a member of a replication group, Galera or NDB cluster and a server that is read only are refused. Where a privilege is missing to see that, it is refused too and the privilege is named. `--allow-unknown` goes past what cannot be seen, and never past what was found.
-- The query runs in a transaction that cannot write to tables. `UPDATE`, `DELETE` and `INSERT ... SELECT` are turned into the query that reads the same rows. What such a transaction does not stop is refused before anything runs: `INTO`, locks, waits, functions from a library and tables that are on another server.
+- It works only in a database that `prepare` marked as a copy. The mark holds for this one server at this address. After a dump with the mark in it is loaded, there or elsewhere, `prepare` has to be run again. A copy of the data files on MySQL keeps the mark when the host name, port, data directory and address are the same too.
+- A replica, a server with connected replicas, a member of a replication group, Galera or NDB cluster and a server that is read only are refused. Where a privilege is missing to see that, it is refused too, with the `GRANT` that shows it. `--allow-unknown` goes past what cannot be seen, and never past what was found.
+- The query runs in a transaction that cannot write to tables. `UPDATE`, `DELETE` and `INSERT ... SELECT` are turned into the query that reads the same rows. What such a transaction does not stop is refused before anything runs: `INTO`, locks, waits, functions from a library and tables of other engines than InnoDB, MyISAM, Aria and MEMORY, such as `MERGE` and `FEDERATED`.
 - A stored function can change settings and write files, and MariaDB can call it while it only explains. So a query that calls one is refused, also through a view and with `--dry-run`. `--run-functions` allows it.
-- Indexes are made hidden, shown only for their own runs and removed at the end, also after Ctrl-C. What `kill -9` leaves is removed by the next run. Their names start with `slowtrial_`. What cannot be removed, because another session holds the table, is named with the statement that removes it.
+- Indexes are made hidden, shown only for their own runs and removed at the end, also after Ctrl-C. What `kill -9` leaves is removed by the next run. Their names start with `slowtrial_`. A signal during the removal waits for it. A second one, later than a second after the first, ends the program at once and names what may be left. Where the account may do that, nothing of it goes into the binary log. What cannot be removed, because another session holds the table, is named with the statement that removes it.
 - One thing changes for good: an index that the server made by itself for a foreign key moves to the end of the list of indexes, when a new one could take its place. The output names it.
 - Values in queries and logs are shown as `?`, unless you ask for them with `--show-values` or `--example`.
 - `mysql://` goes to the own network only and does not check who answers. `mysqls://user@host/database?ca=/path/ca.pem` checks the certificate.

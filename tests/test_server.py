@@ -125,6 +125,7 @@ def test_refuses_stored_functions_also_when_only_explaining(shop: Lab) -> None:
         for query in (
             "SELECT id FROM orders WHERE id = setting()",
             "SELECT id FROM orders WHERE id = `setting` ()",
+            "WITH setting (a) AS (SELECT 1) SELECT setting() FROM setting",
             "SELECT id FROM orders WHERE id = shop.setting()",
             "SELECT * FROM behind LIMIT 1",
             "SELECT * FROM shop.further LIMIT 1",
@@ -134,6 +135,15 @@ def test_refuses_stored_functions_also_when_only_explaining(shop: Lab) -> None:
                 result = shop.run("why", *arguments, "-", given=query)
                 assert result.returncode == 2, query
                 assert "setting()" in result.stderr
+        for query in (
+            "SELECT id FROM orders WHERE id = s\u00e8tting()",
+            "SELECT id FROM orders WHERE id = `SETT\u00cfNG`()",
+            "SELECT id FROM orders WHERE id = `setting `()",
+        ):
+            for arguments in (["--dry-run"], ["--dry-run", "--run-functions"]):
+                result = shop.run("why", *arguments, "-", given=query)
+                assert result.returncode == 2, query
+                assert "can be another function for the server" in result.stderr
         assert shop.ask("SELECT @@GLOBAL.max_connections") == before
         wanted = shop.run("why", "--run-functions", "-", given="SELECT sneaky()")
         assert wanted.returncode == 1
@@ -164,9 +174,15 @@ def test_a_view_that_cannot_be_read_is_refused(shop: Lab) -> None:
         query = "SELECT id FROM open_orders LIMIT 1"
         result = run("why", "--dry-run", "-", given=query, settings=settings)
         assert result.returncode == 1
-        assert "what the view shop.open_orders calls, which needs the SHOW VIEW" in result.stderr
+        assert "what the view shop.open_orders calls" in result.stderr
+        assert "GRANT SHOW VIEW ON `shop`.* TO 'narrow'@'%'" in result.stderr
         odd = run("why", "--dry-run", "-", given="SELECT odd(1)", settings=settings)
-        assert "whether odd is a function from a library, which needs SELECT" in odd.stderr
+        assert "whether odd is a function from a library" in odd.stderr
+        shop.ask(*re.findall(r"GRANT .+? TO 'narrow'@'%'", result.stderr + odd.stderr))
+        again = run("why", "--dry-run", "-", given=query, settings=settings)
+        assert again.returncode == 0, again.stderr
+        odd = run("why", "--dry-run", "-", given="SELECT odd(1)", settings=settings)
+        assert "shop.odd" in odd.stderr
         plain = run(
             "why", "--dry-run", "-", given="SELECT NOW(), MAX(id) FROM orders", settings=settings
         )
@@ -262,6 +278,34 @@ def test_another_database_in_the_log_is_named(shop: Lab) -> None:
     assert "USE other is left out: it runs in shop" in found["notes"]
 
 
+def test_leaves_tables_of_other_engines_alone(shop: Lab) -> None:
+    """An index on a MERGE table makes it unreadable, and it cannot be dropped any more."""
+    shop.ask(
+        "CREATE TABLE part (id INT, a INT, KEY (id)) ENGINE = MyISAM",
+        "INSERT INTO part SELECT d, d FROM digits",
+        "CREATE TABLE merged (id INT, a INT, KEY (id)) ENGINE = MERGE UNION = (part)",
+    )
+    try:
+        for arguments in ([], ["--index", "merged(a)"], ["--dry-run"]):
+            result = shop.run("why", *arguments, "-", given="SELECT * FROM merged WHERE a = 5")
+            assert result.returncode == 1
+            assert "shop.merged has the engine mrg_myisam" in result.stderr.lower()
+        own = shop.run("why", "--index", "merged(a)", "-", given="SELECT 1")
+        assert "merged has the engine mrg_myisam, which gets no index" in own.stderr.lower()
+        assert shop.ask("SELECT a FROM merged WHERE a = 5") == [(5,)]
+        assert shop.run("why", "-", given="SELECT * FROM part WHERE a = 5").returncode == 0
+    finally:
+        shop.ask("DROP TABLE merged", "DROP TABLE part")
+
+
+def test_nothing_goes_into_the_log_for_replicas(shop: Lab) -> None:
+    if shop.is_mariadb:
+        pytest.skip("MariaDB keeps no such log here")
+    before = shop.ask("SHOW BINARY LOGS")
+    assert best(shop.why(CUSTOMER))["indexes"]
+    assert shop.ask("SHOW BINARY LOGS") == before
+
+
 def test_refuses_a_table_on_another_server(shop: Lab) -> None:
     if not shop.is_mariadb:
         pytest.skip("MySQL has to be started with it")
@@ -275,7 +319,7 @@ def test_refuses_a_table_on_another_server(shop: Lab) -> None:
         for query in ("SELECT * FROM far", "SELECT * FROM near"):
             result = shop.run("why", "--dry-run", "-", given=query)
             assert result.returncode == 1
-            assert "shop.far is a table on another server" in result.stderr
+            assert "shop.far has the engine FEDERATED" in result.stderr
             assert shop.password not in result.stderr
     finally:
         shop.ask("DROP VIEW IF EXISTS near", "DROP TABLE IF EXISTS far")
@@ -289,6 +333,10 @@ def test_refuses_functions_from_a_library(shop: Lab) -> None:
         "SELECT MIN(udf_name) FROM performance_schema.user_defined_functions"
         " WHERE udf_name LIKE 'mysqlx%'"
     )
+    accented = str(name).replace("e", "\u00e8")
+    for form in ("SELECT {1}(1)", "WITH {0} (a) AS (SELECT 1) SELECT {0}(1) FROM {0}"):
+        query = form.format(name, accented)
+        assert shop.run("why", "--dry-run", "-", given=query).returncode == 2
     result = shop.run("why", "-", given=f"SELECT `{name}`(1)")
     assert result.returncode == 2
     assert f"{name}() comes from a library" in result.stderr
@@ -567,6 +615,37 @@ def test_a_session_that_is_ended_is_gone(shop: Lab) -> None:
             assert reader not in sessions
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such signals")
+def test_a_signal_twice_at_once_still_removes_everything(shop: Lab) -> None:
+    process = start(shop, CUSTOMER, "--runs", "1000")
+    wait_for(lambda: indexes_of(shop))
+    with held(shop, "SELECT id FROM orders LIMIT 1"):
+        process.send_signal(signal.SIGTERM)
+        process.send_signal(signal.SIGTERM)
+        wait_for(lambda: running(shop, "DROP INDEX"))
+    _, errors = process.communicate(timeout=300)
+    assert process.returncode == 143, errors
+    shop.reset()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such signals")
+def test_a_later_signal_ends_it_and_names_what_is_left(shop: Lab) -> None:
+    process = start(shop, CUSTOMER, "--runs", "1000")
+    wait_for(lambda: indexes_of(shop))
+    with held(shop, "SELECT id FROM orders LIMIT 1"):
+        process.send_signal(signal.SIGTERM)
+        wait_for(lambda: running(shop, "DROP INDEX"))
+        time.sleep(1.2)
+        process.send_signal(signal.SIGTERM)
+        _, errors = process.communicate(timeout=30)
+        assert process.returncode == 143
+        assert "stopped at once: index slowtrial_1 on orders" in errors
+        assert "the next run removes it" in errors
+    wait_for(lambda: not running(shop, "DROP INDEX"))
+    shop.why("SELECT 1")
+    shop.reset()
+
+
 def test_one_run_at_a_time(shop: Lab) -> None:
     process = start(shop, SLOW, "--limit", "5")
     wait_for(lambda: running(shop, "a.total < b.total"))
@@ -638,7 +717,8 @@ def test_a_modest_user_can_do_the_work(shop: Lab) -> None:
     finally:
         shop.ask("DROP USER modest")
     assert refused.returncode == 1
-    assert "or say with --allow-unknown that this server stands alone" in refused.stderr
+    assert "GRANT PROCESS, REP" in refused.stderr
+    assert refused.stderr.count("--allow-unknown") == 1
     assert result.returncode == 0, result.stderr
     assert "takes an unknown size" in result.stdout
     assert "Note: not known whether the server is a replica" in result.stdout

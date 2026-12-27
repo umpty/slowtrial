@@ -4,7 +4,6 @@ import io
 import json
 import os
 import re
-import signal
 import sys
 from collections.abc import Callable, Iterator
 from importlib.metadata import version
@@ -15,7 +14,8 @@ lazy from pymysql import MySQLError
 
 from slowtrial.clean import clean
 from slowtrial.errors import StopError, UsageError
-lazy from slowtrial import marker, plan, query, reach, slowlog
+from slowtrial.signals import SIGNALLED, Signals, Stopped
+lazy from slowtrial import marker, plan, query, reach, rights, slowlog
 lazy from slowtrial.address import FORM, parse
 lazy from slowtrial.document import document
 lazy from slowtrial.ideas import NewIndex
@@ -29,7 +29,6 @@ lazy from slowtrial.words import counted, size
 PROGRAM = "slowtrial"
 CLOSED_PIPE = errno.EINVAL if sys.platform == "win32" else errno.EPIPE
 DONE, FAILED, WRONG_USAGE, INCOMPLETE = range(4)
-SIGNALLED = 128
 CODES = (
     "exit codes: 0 done, 1 failed, 2 wrong usage, "
     "3 done, and something was not measured or not read, which the output names"
@@ -42,14 +41,6 @@ PART = re.compile(
     r"\s*(?P<down>ASC|DESC)?\s*(?:,|$)",
     re.IGNORECASE,
 )
-
-
-class Stopped(BaseException):
-    """A signal asked the program to end."""
-
-    def __init__(self, number: int) -> None:
-        super().__init__()
-        self.number = number
 
 
 class Parser(argparse.ArgumentParser):
@@ -249,19 +240,17 @@ def connect(options: argparse.Namespace, limit: float) -> Server:
     return Server(parse(options.copy), os.environ.get("SLOWTRIAL_PASSWORD", ""), limit)
 
 
-def run_prepare(options: argparse.Namespace) -> tuple[str, int]:
+def run_prepare(options: argparse.Namespace, signals: Signals) -> tuple[str, int]:
     with connect(options, 60) as server:
         schema = server.address.schema
         found = marker.look_around(server)
-        about = [
-            (
-                f"{clean(schema)} on {clean(server.address.where)}: {server.name}, "
-                f"{size(found.bytes)}, {counted(found.others, 'other session')} in it"
-            ),
-            *(f"Not known: {clean(one)}" for one in found.unknown),
-        ]
-        sys.stderr.write("\n".join(about) + "\n")
+        sys.stderr.write(
+            f"{clean(schema)} on {clean(server.address.where)}: {server.name}, "
+            f"{size(found.bytes)}, {counted(found.others, 'other session')} in it\n"
+        )
         marker.alone(server, allows_unknown=options.allow_unknown)
+        if found.unknown:
+            sys.stderr.write(f"Note: {clean(rights.listed(found.unknown))}\n")
         if options.dry_run:
             return "Nothing was marked\n", DONE
         typed = options.confirm
@@ -276,12 +265,13 @@ def run_prepare(options: argparse.Namespace) -> tuple[str, int]:
             typed = sys.stdin.readline().strip()
         if typed != schema:
             raise StopError("the name is another one, and nothing was marked")
-        marker.prepare(server)
+        with signals.held():
+            marker.prepare(server)
     done = f"{clean(schema)} is marked as a copy, in its table {marker.MARKER}\n"
     return done, DONE
 
 
-def run_why(options: argparse.Namespace) -> tuple[str, int]:
+def run_why(options: argparse.Namespace, signals: Signals) -> tuple[str, int]:
     asked = query.read(read_text(options.query))
     production = plan.pasted(read_text(str(options.plan))) if options.plan else None
     progress = Progress(is_shown=not options.quiet)
@@ -291,8 +281,9 @@ def run_why(options: argparse.Namespace) -> tuple[str, int]:
             marker.require(server)
             around = marker.alone(server, allows_unknown=options.allow_unknown)
             marker.lock(server)
-            notes = [f"not known {one}" for one in around.unknown]
-            notes += remains(server, is_dry=options.dry_run)
+            notes = [rights.listed(around.unknown)] if around.unknown else []
+            with signals.held():
+                notes += remains(server, is_dry=options.dry_run)
             notes += check(server, asked, options)
             server.set_now(asked.now if asked.now is not None else server.now)
             trial = Trial(
@@ -300,6 +291,7 @@ def run_why(options: argparse.Namespace) -> tuple[str, int]:
                 asked.text,
                 Options(options.runs, options.all, tuple(options.index), options.dry_run),
                 progress,
+                signals,
             )
             found = trial.run()
             notes += notes_on(found, trial.tables)
@@ -336,12 +328,21 @@ def check(server: Server, asked: query.Query, options: argparse.Namespace) -> li
     if problem := query.clash(asked.text, set(str(server.variable("sql_mode")).split(","))):
         raise UsageError(f"the server has sql_mode {problem}")
     found = reach.follow(server, asked.text)
+    if found.banned:
+        raise UsageError(f"{min(found.banned)}() cannot be tried")
     if found.loaded:
         raise UsageError(
             f"{min(found.loaded)}() comes from a library, and nothing holds back what it does"
         )
-    if found.remote:
-        raise StopError(f"{min(found.remote)} is a table on another server, which is no copy")
+    if found.strange:
+        raise UsageError(
+            f"{min(found.strange)}() can be another function for the server, which looks past "
+            "accents and spaces: write a stored function as database.name()"
+        )
+    for name, engine in found.engines.items():
+        raise StopError(
+            f"{name} has the engine {engine}, and only InnoDB, MyISAM, Aria and MEMORY are tried"
+        )
     called = ", ".join(f"{one}()" for one in sorted(found.functions))
     if called and not options.run_functions:
         raise UsageError(
@@ -349,11 +350,8 @@ def check(server: Server, asked: query.Query, options: argparse.Namespace) -> li
             "files, also while it is only explained: --run-functions allows that"
         )
     if found.unknown and not options.allow_unknown:
-        raise StopError(
-            f"not known {'; not known '.join(found.unknown)}. Give the privilege, "
-            "or go on with --allow-unknown"
-        )
-    notes = [f"not known {one}" for one in found.unknown]
+        raise StopError(rights.refusal(server, found.unknown))
+    notes = [rights.listed(found.unknown)] if found.unknown else []
     if called:
         notes.append(f"{called} ran as part of the query, and what it does beside is not undone")
     if asked.database and asked.database != server.address.schema:
@@ -376,7 +374,7 @@ def log_lines(name: str) -> Iterator[str]:
         raise StopError(f"{name}: {getattr(error, 'strerror', None) or error}") from None
 
 
-def run_log(options: argparse.Namespace) -> tuple[str, int]:
+def run_log(options: argparse.Namespace, _: Signals) -> tuple[str, int]:
 
     log = slowlog.Log()
     for name in options.files:
@@ -400,10 +398,10 @@ def run_log(options: argparse.Namespace) -> tuple[str, int]:
 RUNS = {"prepare": run_prepare, "why": run_why, "log": run_log}
 
 
-def run(options: argparse.Namespace) -> tuple[str, int]:
+def run(options: argparse.Namespace, signals: Signals) -> tuple[str, int]:
 
     try:
-        return RUNS[options.command](options)
+        return RUNS[options.command](options, signals)
     except MySQLError as error:
         stop = StopError(f"the server says: {said(error)}")
         for one in getattr(error, "__notes__", ()):
@@ -411,18 +409,11 @@ def run(options: argparse.Namespace) -> tuple[str, int]:
         raise stop from None
 
 
-def watch_signals() -> None:
-    """The first signal ends the work and cleans up. The second one ends the program."""
-
-    def stop(number: int, _: object) -> None:
-        for one in watched:
-            signal.signal(one, signal.SIG_DFL)
-        raise Stopped(number)
-
-    names = ("SIGINT", "SIGTERM", "SIGHUP")
-    watched = [getattr(signal, name) for name in names if hasattr(signal, name)]
-    for one in watched:
-        signal.signal(one, stop)
+def code_of(error: StopError | Stopped, signals: Signals) -> int:
+    """After a signal it is that signal that ended it, whatever went wrong because of it."""
+    if signals.first is not None:
+        return SIGNALLED + signals.first
+    return WRONG_USAGE if isinstance(error, UsageError) else FAILED
 
 
 def complain(error: BaseException, text: str) -> None:
@@ -434,27 +425,22 @@ def complain(error: BaseException, text: str) -> None:
 def main() -> int:
     if sys.stdout is None:
         sys.exit(f"{PROGRAM}: there is no standard output")
+    signals = Signals()
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="backslashreplace", newline="\n")
     try:
         try:
             options = arguments().parse_args()
-            watch_signals()
-            text, code = run(options)
+            signals.watch()
+            text, code = run(options, signals)
             sys.stdout.write(text)
             return code
         finally:
             sys.stdout.flush()
-    except UsageError as error:
+    except (StopError, Stopped) as error:
         complain(error, str(error))
-        return WRONG_USAGE
-    except StopError as error:
-        complain(error, str(error))
-        return FAILED
-    except Stopped as stopped:
-        complain(stopped, "stopped")
-        return SIGNALLED + stopped.number
+        return code_of(error, signals)
     except OSError as error:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         if error.errno != CLOSED_PIPE:

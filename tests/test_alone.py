@@ -1,5 +1,6 @@
 """Servers that do not stand alone, each a real one."""
 
+import re
 import subprocess
 import time
 from collections.abc import Iterator
@@ -70,7 +71,7 @@ def test_a_member_of_a_replication_group_is_refused(image: str) -> None:
             "GRANT ALL ON shop.* TO limited",
         )
         code, said = tried(lab, user="limited")
-        assert (code, "SELECT on performance_schema" in said) == (1, True), said
+        assert (code, "GRANT SELECT ON performance_schema.* TO 'limited'@'%'" in said) == (1, True)
         assert not has_mark(lab)
 
 
@@ -103,12 +104,12 @@ def test_a_replica_is_refused_and_so_is_one_that_cannot_be_seen(image: str) -> N
         )
         code, said = tried(lab, user="limited")
         assert code == 1
-        assert "not known whether the server is a replica, which needs" in said
-        assert "needs the PROCESS privilege" in said
+        assert said.count("whether the server is a replica") == 1
+        assert "whether other servers replicate from this one" in said
         assert "SQL syntax" not in said
         assert not has_mark(lab)
-        code, said = tried(lab, "--allow-unknown", user="limited")
-        assert (code, "Note: not known whether the server is a replica" in said) == (0, True), said
+        code, answer = tried(lab, "--allow-unknown", user="limited")
+        assert (code, "Note: not known whether the server is a replica" in answer) == (0, True)
         without = run(
             "why",
             "-",
@@ -120,6 +121,8 @@ def test_a_replica_is_refused_and_so_is_one_that_cannot_be_seen(image: str) -> N
         )
         assert without.returncode == 1
         assert "--allow-unknown" in without.stderr
+        lab.ask(re.findall(r"GRANT .+? TO '\w+'@'%'", said)[0])
+        assert tried(lab, user="limited")[0] == 0
         name = " 'far'" if lab.is_mariadb else ""
         words = "MASTER"
         if not lab.is_mariadb and lab.number >= (8, 4):
@@ -161,9 +164,20 @@ def test_the_mark_stays_behind_when_a_backup_is_loaded(image: str, network: str)
         )
         assert has_mark(second)
         code, said = first_try(second)
-        assert (code, "before a backup was loaded" in said) == (1, True), said
+        assert (code, "before a dump was loaded" in said) == (1, True), said
 
 
 def first_try(lab: Lab) -> tuple[int, str]:
     asked = lab.run("why", "-", given="SELECT 1")
     return asked.returncode, asked.stdout + asked.stderr
+
+
+def test_every_kind_of_read_only_is_refused(image: str) -> None:
+    with Lab(image) as lab:
+        kinds = ["1"]
+        if lab.is_mariadb and lab.number >= (12, 1):
+            kinds += ["'NO_LOCK'", "'NO_LOCK_NO_ADMIN'"]
+        for one in kinds:
+            lab.ask(f"SET GLOBAL read_only = {one}")
+            code, said = tried(lab, "--allow-unknown")
+            assert (code, "the server is read only" in said) == (1, True), said

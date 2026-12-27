@@ -32,6 +32,7 @@ WITHOUT_INDEX = {
     "geometrycollection",
     "vector",
 }
+ENGINES = {"innodb", "myisam", "aria", "memory"}
 KEY_BYTES = 3072
 OLD_KEY_BYTES = 767
 OLD_FORMATS = {"compact", "redundant"}

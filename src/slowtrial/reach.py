@@ -1,17 +1,20 @@
-"""Finds what a query reaches outside of the tables of the copy: functions and other servers.
+"""Finds what a query reaches outside of plain tables: functions, and engines that do more.
 
 A transaction that only reads stops writes to tables. It does not stop a function that changes a
 setting or writes a file, and MariaDB already calls functions while it explains a query.
 """
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib import resources
 
-from slowtrial.query import calls, lists, names
-from slowtrial.server import Server
+from slowtrial.query import NEVER, calls, names
+from slowtrial.rights import Unknown
+from slowtrial.schema import ENGINES
+from slowtrial.server import Server, quote
 
-REMOTE = {"FEDERATED", "CONNECT", "SPIDER", "NDBCLUSTER", "NDB"}
+PLAIN = re.compile(r"[a-z0-9_$]+")
 AT_ONCE = 500
 
 
@@ -21,8 +24,10 @@ class Reach:
 
     functions: set[str] = field(default_factory=set)
     loaded: set[str] = field(default_factory=set)
-    remote: set[str] = field(default_factory=set)
-    unknown: list[str] = field(default_factory=list)
+    banned: set[str] = field(default_factory=set)
+    strange: set[str] = field(default_factory=set)
+    engines: dict[str, str] = field(default_factory=dict)
+    unknown: list[Unknown] = field(default_factory=list)
 
 
 def native() -> set[str]:
@@ -44,47 +49,43 @@ def follow(server: Server, sql: str) -> Reach:
             if place in seen:
                 continue
             seen.add(place)
-            if row["engine"].upper() in REMOTE:
-                found.remote.add(shown)
-            elif row["type"] == "VIEW":
-                definition = view(server, *place)
-                if definition:
-                    waiting.append((row["schema"], definition))
-                else:
-                    found.unknown.append(
-                        f"what the view {shown} calls, which needs the SHOW VIEW privilege"
-                    )
+            if row["type"] != "VIEW":
+                if row["engine"].lower() not in ENGINES:
+                    found.engines[shown] = row["engine"] or "unknown"
+                continue
+            definition = view(server, *place)
+            if definition:
+                waiting.append((row["schema"], definition))
+            else:
+                where = f"{quote(row['schema'])}.*"
+                found.unknown.append(Unknown(f"what the view {shown} calls", "SHOW VIEW", where))
     return found
 
 
 def look_at_calls(server: Server, schema: str, text: str, found: Reach) -> None:
     called = calls(text)
-    if not called:
+    found.functions |= {f"{owner}.{name}" for owner, name in called if owner}
+    alone = {name for owner, name in called if not owner}
+    found.banned |= {name for name in alone if name.upper() in NEVER}
+    # The server takes e with an accent for e when it looks a function up. Nothing here can.
+    found.strange |= {name for name in alone if not PLAIN.fullmatch(name)}
+    for some in groups(sorted(alone)):
+        rows = server.ask(
+            "SELECT routine_name AS name FROM information_schema.routines"
+            " WHERE routine_type = 'FUNCTION' AND routine_schema = %s AND routine_name IN %s",
+            (schema, some),
+        )
+        found.functions |= {str(row["name"]).lower() for row in rows}
+    strangers = alone - native() - found.functions
+    if not strangers:
         return
-    stored = {
-        (str(row["schema_name"]).lower(), str(row["name"]).lower())
-        for some in groups(sorted({name for _, name in called}))
-        for row in server.ask(
-            "SELECT routine_schema AS schema_name, routine_name AS name"
-            " FROM information_schema.routines"
-            " WHERE routine_type = 'FUNCTION' AND routine_name IN %s",
-            (some,),
-        )
-    }
-    known = native()
-    for owner, name in called:
-        if owner:
-            found.functions.add(f"{owner}.{name}")
-        elif (schema.lower(), name) in stored:
-            found.functions.add(name)
-    strangers = {name for owner, name in called if not owner and name not in known}
-    strangers -= found.functions | lists(text)
-    loaded = server.loaded_functions() if strangers else set()
+    loaded = server.loaded_functions()
     if loaded is None:
-        found.unknown.append(
-            f"whether {', '.join(sorted(strangers))} is a function from a library, "
-            "which needs SELECT on mysql.func"
-        )
+        what = f"whether {', '.join(sorted(strangers))} is a function from a library"
+        found.unknown.append(Unknown(what, "SELECT", "mysql.func"))
+        if not server.is_mariadb:
+            place = "performance_schema.user_defined_functions"
+            found.unknown.append(Unknown(what, "SELECT", place))
     else:
         found.loaded |= strangers & loaded
 
