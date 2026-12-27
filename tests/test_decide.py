@@ -212,6 +212,21 @@ def test_an_index_of_ones_own_is_timed_in_any_case() -> None:
     assert trial.found.variants[0].verdict is Verdict.NO_DIFFERENCE
 
 
+def test_an_index_of_ones_own_wins_only_when_it_is_quicker() -> None:
+    own = NewIndex("orders", (Part("status"),))
+    for seconds, columns in ((0.01, ("customer_id",)), (0.001, ("status",))):
+        by_status = {frozenset(): WHOLE, frozenset({"status"}): reading(10, 10, seconds=seconds)}
+
+        def answer(
+            _: str, seen: frozenset[str], known: dict[frozenset[str], Reading] = by_status
+        ) -> Reading:
+            return known.get(seen, FEW)
+
+        trial, _ = tried(answer, Options(runs=5, own=(own,)))
+        assert trial.found.best is not None
+        assert trial.found.best.idea[0].columns == columns
+
+
 def test_what_is_made_is_removed_when_something_goes_wrong() -> None:
     def answer(_: str, seen: frozenset[str]) -> Reading:
         if seen:

@@ -106,6 +106,18 @@ def test_refuses_functions_that_write(shop: Lab) -> None:
     shop.reset()
 
 
+def test_refuses_functions_from_a_library(shop: Lab) -> None:
+    if shop.is_mariadb:
+        pytest.skip("MariaDB comes without one")
+    [[name]] = shop.ask(
+        "SELECT MIN(udf_name) FROM performance_schema.user_defined_functions"
+        " WHERE udf_name LIKE 'mysqlx%'"
+    )
+    result = shop.run("why", "-", given=f"SELECT `{name}`(1)")
+    assert result.returncode == 2
+    assert f"{name}() is loaded into the server from a file" in result.stderr
+
+
 def test_joins_get_an_index_on_the_side_that_is_read(shop: Lab) -> None:
     found = shop.why(
         "SELECT c.id FROM customers c WHERE NOT EXISTS"

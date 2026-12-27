@@ -451,7 +451,8 @@ class Trial:
         """The cheapest of the ones that are nearly as fast as the fastest.
 
         That is no index before one, and an index that only finds the rows before a wider one
-        that holds everything. Of the rest the first one, which serves the most conditions.
+        that holds everything. Of the rest the first one, which serves the most conditions,
+        and one that was given only when it is clearly quicker.
         """
         good = [
             one
@@ -468,7 +469,12 @@ class Trial:
             NEARLY * quickest + TINY,
             min(ACCEPTABLE * quickest, start - WORTH * (start - quickest)),
         )
-        return min((one for one in good if (one.seconds or 0) <= slowest), key=cost)
+        near = [one for one in good if (one.seconds or 0) <= slowest]
+        return min(near, key=self._cost)
+
+    def _cost(self, one: Variant) -> tuple[int, bool, bool]:
+        is_own = any(index in self.options.own for index in one.idea)
+        return len(one.idea), any(index.is_wide for index in one.idea), is_own
 
     def _gaps(self) -> None:
         gaps = self.found.gaps
@@ -507,10 +513,6 @@ def keys(steps: list[Step]) -> set[str]:
 
 def work(one: Variant) -> int:
     return one.first.rows + one.first.pages if one.first else 0
-
-
-def cost(one: Variant) -> tuple[int, bool]:
-    return len(one.idea), any(index.is_wide for index in one.idea)
 
 
 def reads_less(one: Reading, base: Reading) -> bool:
