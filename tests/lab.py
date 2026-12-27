@@ -16,6 +16,7 @@ import pymysql
 SCRIPT = Path(sys.executable).with_name("slowtrial")
 SCHEMA = Path(__file__).with_name("shop.sql")
 LIFETIME = "5400"
+ENTRY = "docker-entrypoint.sh"
 WAIT = 300
 MARKED = "Quetzalcoatl"
 
@@ -69,7 +70,7 @@ class Lab:
             *["--memory", "2g", "--publish", "127.0.0.1::3306"],
             *["--env", f"MYSQL_ROOT_PASSWORD={self.password}", "--env", "MYSQL_DATABASE=shop"],
             *["--entrypoint", "sh", self.image, "-c"],
-            f'exec timeout {LIFETIME} "$(command -v docker-entrypoint.sh)" "$@"',
+            f'exec timeout {LIFETIME} "$(command -v docker-entrypoint.sh || echo /{ENTRY})" "$@"',
             *[
                 "sh",
                 "mariadbd" if self.is_mariadb else "mysqld",
