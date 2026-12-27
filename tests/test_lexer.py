@@ -22,6 +22,7 @@ SQL = st.text(alphabet="ab1 '\"`\\/*#-;(),.=@%:!+\n\t\u202e\x1b", max_size=60)
         ("'root'@'secret'", "?@?"),
         ("/*!50000 where a = 'secret' */", "/*!50000 where a = ? */"),
         ("/*+ MAX_EXECUTION_TIME(77) */", "/*+ MAX_EXECUTION_TIME(?) */"),
+        ("select 1e5from t", "select ?from t"),
         ("select 'secret", "select ?"),
         ("select /* secret", "select ?"),
         ("select 1abc, t.2b, a%s, a % 5", "select 1abc, t.2b, a%s, a % ?"),

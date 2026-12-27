@@ -20,6 +20,7 @@ type Row = dict[str, Value]
 
 CONNECT_SECONDS = 10
 SLACK_SECONDS = 15
+PAUSE_SECONDS = 0.02
 LOCK_SECONDS = 20
 OLDEST = {"MySQL": (8, 0, 18), "MariaDB": (10, 6, 0)}
 READING_MODES = {
@@ -91,7 +92,7 @@ class Server:
         self.address = address
         self.limit = limit
         self._password = password
-        self._host = reach(address)
+        self.host = reach(address)
         self._worker: pymysql.Connection[DictCursor] | None = None
         self._reader: pymysql.Connection[SSCursor] | None = None
         self._reader_id = 0
@@ -109,7 +110,6 @@ class Server:
                 "an index and tell what it read"
             )
         self.now = int(time.time())
-        self.modes: list[str] = []
 
     @property
     def name(self) -> str:
@@ -135,14 +135,14 @@ class Server:
         address = self.address
         try:
             return pymysql.connect(
-                host=self._host,
+                host=self.host,
                 port=address.port,
                 unix_socket=address.socket or None,
                 user=address.user,
                 password=self._password,
                 database=address.schema,
                 ssl=encryption(address),
-                ssl_disabled=not address.is_encrypted and is_here(self._host, address),
+                ssl_disabled=not address.is_encrypted and is_here(self.host, address),
                 charset="utf8mb4",
                 autocommit=True,
                 connect_timeout=CONNECT_SECONDS,
@@ -183,12 +183,19 @@ class Server:
         return self._worker
 
     def _kill(self, session: int) -> None:
+        """Ends a session and waits until it is gone, so that nothing it was at comes after."""
         with (
             suppress(pymysql.MySQLError, StopError),
             self._connect(Cursor, SLACK_SECONDS) as killer,
             killer.cursor() as cursor,
         ):
-            cursor.execute(f"KILL {session}")
+            with suppress(pymysql.MySQLError):
+                cursor.execute(f"KILL {session}")
+            end = time.monotonic() + SLACK_SECONDS
+            while time.monotonic() < end and cursor.execute(
+                "SELECT id FROM information_schema.processlist WHERE id = %s", (session,)
+            ):
+                time.sleep(PAUSE_SECONDS)
 
     def value(self, sql: str, values: Sequence[Value | list[str]] = ()) -> Value:
         rows = self.ask(sql, values)
@@ -230,7 +237,6 @@ class Server:
             [row] = cursor.fetchall()
             self._reader_id = int(row[1])
             modes = bytes(row[0]).decode().split(",")
-            self.modes = sorted(set(modes) & READING_MODES)
             kept = ",".join(mode for mode in modes if mode not in READING_MODES)
             cursor.execute(f"SET SESSION sql_mode = '{kept}'")
             limit = f"max_statement_time = {self.limit}"
@@ -303,6 +309,13 @@ class Server:
     def read_inside(self, sql: str) -> Reading:
         """Runs a query and lets the server throw its rows away. Nothing is said about them."""
         return self.read(f"{self.discard} {sql}")
+
+    def fetch(self, sql: str) -> tuple[list[int], list[tuple[bytes | None, ...]]]:
+        """The type of each column and the rows as the server writes them."""
+        with self._read_only() as cursor:
+            cursor.execute(sql)
+            kinds = [int(column[1]) for column in cursor.description or ()]
+            return kinds, list(cursor.fetchall())
 
     @property
     def discard(self) -> str:

@@ -28,7 +28,7 @@ def lines(
         yield ""
         yield "Because"
         yield from (f"  {clean(one.text)}" for one in found.causes)
-    elif found.is_understood:
+    elif found.is_understood and not found.outside:
         yield ""
         yield "Because of none of the usual causes"
     yield ""

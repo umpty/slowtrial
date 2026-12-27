@@ -3,7 +3,8 @@
 import math
 import re
 import statistics
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from itertools import combinations, product
@@ -40,6 +41,10 @@ WORTH = 0.8
 TINY = 0.0005
 FEW_PAGES = 10
 MANY_ROWS = 10_000
+MOST_COMPARED = 100_000
+FLOAT, DOUBLE = 4, 5
+DIGITS = {FLOAT: 1e-5, DOUBLE: 1e-9}
+NOTHING = 1e-12
 
 
 class Verdict(StrEnum):
@@ -58,6 +63,8 @@ class Result(StrEnum):
     SAME = "same result"
     SAME_IN_OTHER_ORDER = "same rows, in another order among equals"
     LIMIT_DIFFERS = "same result, but LIMIT picks other rows among equals"
+    ROUNDED = "same result, rounded otherwise in the last digits"
+    OPEN = "another answer, which the query leaves open"
     DIFFERS = "another result"
     CHANGES = "the result changes by itself"
     UNKNOWN = "result not compared"
@@ -113,6 +120,7 @@ class Findings:
     outside: list[str] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
     kept: list[str] = field(default_factory=list)
+    stays: list[str] = field(default_factory=list)
     is_understood: bool = True
     leaves_rows: bool = False
 
@@ -183,20 +191,42 @@ class Trial:
         self.tables: dict[str, Table] = {}
         self.base = Variant(sql)
         self.found = Findings(self.base, [])
-        self.compared: dict[str, Result | None] = {}
+        self.compared: dict[str, Result] = {}
 
     def run(self) -> Findings:
-        try:
+        if self.options.is_dry:
             self._explain()
-            if not self.options.is_dry:
-                self._try()
-        finally:
-            self.progress("cleaning up")
-            self.server.stop_reading()
-            clean_up(self.server, price.SCRATCH, PREFIX)
-        if self.found.best:
-            self._price(self.found.best)
+            return self.found
+        with self._cleaning():
+            self._explain()
+            self._try()
+        if self.found.best and not self.found.stays:
+            with self._cleaning():
+                self._price(self.found.best)
+        self.found.gaps += self.found.stays
         return self.found
+
+    @contextmanager
+    def _cleaning(self) -> Iterator[None]:
+        """Removes what was made. What stays is a gap, or a note on the error that is under way."""
+        try:
+            yield
+        except BaseException as error:
+            for one in self._clean():
+                error.add_note(one)
+            raise
+        self.found.stays += self._clean()
+
+    def _clean(self) -> list[str]:
+        self.progress("cleaning up")
+        self.server.stop_reading()
+        try:
+            _, left = clean_up(self.server, price.SCRATCH, PREFIX, self.progress)
+        except (StopError, pymysql.MySQLError) as error:
+            why = said(error) if isinstance(error, pymysql.MySQLError) else str(error)
+            made = f"the table {price.SCRATCH} and every index {PREFIX}..."
+            return [f"what was made may still be there ({why}): the next run removes {made}"]
+        return left
 
     def _facts(self, sql: str) -> Facts:
         tree = parse(sql)
@@ -325,49 +355,64 @@ class Trial:
                 found.variants.append(both)
 
     def _compare(self, one: Variant) -> Result:
+        """An index cannot change the answer, so only a rewrite can have a wrong one."""
         first, base = one.first, self.base.first
         if first is None or base is None:
             return Result.UNKNOWN
-        is_open = has_limit(self.base.text)
+        found = Result.SAME
         if one.rewrite:
-            if one.text not in self.compared:
-                self.compared[one.text] = self._compare_whole(one.text)
-            problem = self.compared[one.text]
-            if problem:
-                return problem
-            is_open = without_limit(self.base.text) is not None
+            found = self._compare_rewrite(one)
+            if found not in SAFE:
+                return found
         if first.has_result_of(base):
-            return Result.SAME if first.order == base.order else self._order()
-        result = Result.LIMIT_DIFFERS if is_open else Result.DIFFERS
-        return self._unless_restless(self.base.text, base, result)
+            return found if first.order == base.order else self._order(found)
+        if found is not Result.SAME:
+            return found
+        is_open = Result.LIMIT_DIFFERS if has_limit(self.base.text) else Result.OPEN
+        return self._difference(self.base.text, one.text, base, is_open)
 
-    def _compare_whole(self, text: str) -> Result | None:
-        """Compares a rewrite without its LIMIT, and gives what is wrong with it."""
-        old, new = without_limit(self.base.text), without_limit(text)
-        if old is None or new is None:
-            return None
-        before, after = self._read(old), self._read(new)
-        if before is None or after is None:
-            return Result.UNKNOWN
-        if after.has_result_of(before):
-            return None
-        return self._unless_restless(old, before, Result.DIFFERS)
+    def _compare_rewrite(self, one: Variant) -> Result:
+        """Compares the text of a rewrite once, whatever index it is tried with."""
+        if one.text not in self.compared:
+            old = without_limit(self.base.text) or self.base.text
+            new = without_limit(one.text) or one.text
+            before, after = self._read(old), self._read(new)
+            if before is None or after is None:
+                self.compared[one.text] = Result.UNKNOWN
+            elif after.has_result_of(before):
+                self.compared[one.text] = Result.SAME
+            else:
+                self.compared[one.text] = self._difference(old, new, before, Result.DIFFERS)
+        return self.compared[one.text]
 
-    def _order(self) -> Result:
+    def _order(self, found: Result) -> Result:
         """Only an order that the query asks for is part of its result."""
-        found = code(self.base.text)
-        is_ordered = any(one.is_word("ORDER") for one in found)
-        return Result.SAME_IN_OTHER_ORDER if is_ordered else Result.SAME
+        is_ordered = any(one.is_word("ORDER") for one in code(self.base.text))
+        return Result.SAME_IN_OTHER_ORDER if is_ordered and found is Result.SAME else found
 
-    def _unless_restless(self, sql: str, before: Reading, result: Result) -> Result:
-        """Asks the query as it is once more: when that differs too, nothing can be said."""
+    def _difference(self, old: str, new: str, before: Reading, result: Result) -> Result:
+        """Looks whether a difference is only rounding, or comes and goes by itself."""
         visible = self.shelf.visible
         self.shelf.show(())
-        again = self._read(sql)
+        again = self._read(old)
+        kept = self._fetch(old, before)
         self.shelf.show(visible)
         if again is None:
             return Result.UNKNOWN
-        return result if again.has_result_of(before) else Result.CHANGES
+        if not again.has_result_of(before):
+            return Result.CHANGES
+        changed = self._fetch(new, before)
+        if kept and changed and is_rounding(kept, changed):
+            return Result.ROUNDED
+        return result
+
+    def _fetch(self, sql: str, size: Reading) -> Fetched | None:
+        if size.returned > MOST_COMPARED:
+            return None
+        try:
+            return self.server.fetch(sql)
+        except LimitError:
+            return None
 
     def _is_promising(self, one: Variant) -> bool:
         if one.first is None:
@@ -472,12 +517,17 @@ class Trial:
         near = [one for one in good if (one.seconds or 0) <= slowest]
         return min(near, key=self._cost)
 
-    def _cost(self, one: Variant) -> tuple[int, bool, bool]:
+    def _cost(self, one: Variant) -> tuple[int, bool, bool, bool]:
         is_own = any(index in self.options.own for index in one.idea)
-        return len(one.idea), any(index.is_wide for index in one.idea), is_own
+        is_wide = any(index.is_wide for index in one.idea)
+        return len(one.idea), is_wide, is_own, one.rewrite is not None
 
     def _gaps(self) -> None:
         gaps = self.found.gaps
+        for one in self.found.variants:
+            if one.verdict is Verdict.REFUSED:
+                listed = " and ".join(index.shown for index in one.idea)
+                gaps.append(f"{listed} was not tried: {one.reason}")
         if not self.found.is_understood:
             gaps.append("the query cannot be read here, so it was only measured")
         if self.base.first is None:
@@ -504,7 +554,40 @@ class Trial:
                 found.prices.append(measured)
 
 
-SAFE = {Result.SAME, Result.SAME_IN_OTHER_ORDER, Result.LIMIT_DIFFERS}
+SAFE = {Result.SAME, Result.SAME_IN_OTHER_ORDER, Result.LIMIT_DIFFERS, Result.ROUNDED}
+type Cells = tuple[bytes | None, ...]
+type Fetched = tuple[list[int], list[Cells]]
+
+
+def is_rounding(one: Fetched, other: Fetched) -> bool:
+    """Whether two results differ only in the last digits of floating point numbers.
+
+    Adding up in another order gives another last digit. Everything else has to be equal.
+    """
+    kinds, rows = one
+    floats = [place for place, kind in enumerate(kinds) if kind in DIGITS]
+    if not floats or kinds != other[0] or len(rows) != len(other[1]):
+        return False
+
+    def parts(row: Cells) -> tuple[list[tuple[bool, bytes]], list[tuple[bool, float]]]:
+        exact = [(cell is None, cell or b"") for n, cell in enumerate(row) if n not in floats]
+        return exact, [(row[n] is None, float(row[n] or 0)) for n in floats]
+
+    pairs = list(zip(sorted(map(parts, rows)), sorted(map(parts, other[1])), strict=True))
+    if any(old[0] != new[0] for old, new in pairs):
+        return False
+    for number, place in enumerate(floats):
+        cells = [(old[1][number], new[1][number]) for old, new in pairs]
+        largest = max((abs(cell[1]) for pair in cells for cell in pair), default=0)
+        if any(
+            old[0] != new[0]
+            or not math.isclose(
+                old[1], new[1], rel_tol=DIGITS[kinds[place]], abs_tol=NOTHING * largest
+            )
+            for old, new in cells
+        ):
+            return False
+    return True
 
 
 def keys(steps: list[Step]) -> set[str]:

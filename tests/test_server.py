@@ -5,12 +5,16 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 from tests.lab import MARKED, SCRIPT, Lab, run
+
+from slowtrial.address import parse
+from slowtrial.server import Server
 
 DAY = "SELECT id, total FROM orders WHERE DATE(created_at) = '2025-09-17'"
 CUSTOMER = "SELECT id FROM orders WHERE customer_id = 77 AND status = 'open' ORDER BY created_at"
@@ -92,18 +96,190 @@ def test_reads_what_an_update_or_delete_would_change(shop: Lab) -> None:
         shop.reset()
 
 
-def test_refuses_functions_that_write(shop: Lab) -> None:
+SNEAKY = (
+    "CREATE FUNCTION sneaky() RETURNS INT MODIFIES SQL DATA"
+    " BEGIN INSERT INTO digits VALUES (10); RETURN 1; END"
+)
+SETTING = (
+    "CREATE FUNCTION setting() RETURNS INT NO SQL"
+    " BEGIN SET GLOBAL max_connections = 77; RETURN 1; END"
+)
+MAKE_FUNCTIONS = (
+    SNEAKY,
+    SETTING,
+    "CREATE VIEW behind AS SELECT id, setting() AS s FROM orders",
+    "CREATE VIEW further AS SELECT * FROM behind",
+)
+DROP_FUNCTIONS = (
+    "DROP VIEW further",
+    "DROP VIEW behind",
+    "DROP FUNCTION setting",
+    "DROP FUNCTION sneaky",
+)
+
+
+def test_refuses_stored_functions_also_when_only_explaining(shop: Lab) -> None:
+    before = shop.ask("SELECT @@GLOBAL.max_connections")
+    shop.ask(*MAKE_FUNCTIONS)
+    try:
+        for query in (
+            "SELECT id FROM orders WHERE id = setting()",
+            "SELECT id FROM orders WHERE id = `setting` ()",
+            "SELECT id FROM orders WHERE id = shop.setting()",
+            "SELECT * FROM behind LIMIT 1",
+            "SELECT * FROM shop.further LIMIT 1",
+            "UPDATE orders SET status = 'a' WHERE id = setting()",
+        ):
+            for arguments in ([], ["--dry-run"], ["--allow-unknown"]):
+                result = shop.run("why", *arguments, "-", given=query)
+                assert result.returncode == 2, query
+                assert "setting()" in result.stderr
+        assert shop.ask("SELECT @@GLOBAL.max_connections") == before
+        wanted = shop.run("why", "--run-functions", "-", given="SELECT sneaky()")
+        assert wanted.returncode == 1
+        assert "READ ONLY transaction" in wanted.stderr
+        shop.ask("DROP VIEW further", "DROP VIEW behind", "DROP FUNCTION setting")
+        shop.ask("CREATE FUNCTION setting() RETURNS INT NO SQL RETURN 1")
+        found = shop.why("SELECT setting()", "--run-functions")
+        assert "setting() ran as part of the query" in found["notes"][0]
+        shop.ask(*MAKE_FUNCTIONS[2:])
+    finally:
+        shop.ask(*DROP_FUNCTIONS)
+    shop.reset()
+
+
+def test_a_view_that_cannot_be_read_is_refused(shop: Lab) -> None:
     shop.ask(
-        "CREATE FUNCTION sneaky() RETURNS INT MODIFIES SQL DATA"
-        " BEGIN INSERT INTO digits VALUES (10); RETURN 1; END"
+        "CREATE USER narrow IDENTIFIED BY 'narrow-password'",
+        "GRANT SELECT, INDEX, ALTER, CREATE, DROP, INSERT ON shop.* TO narrow",
+    )
+    settings = {
+        "SLOWTRIAL_COPY": shop.address.replace("root@", "narrow@"),
+        "SLOWTRIAL_PASSWORD": "narrow-password",
+    }
+    try:
+        shop.ask("GRANT PROCESS, REPLICATION CLIENT ON *.* TO narrow")
+        if shop.is_mariadb:
+            shop.ask("GRANT REPLICA MONITOR ON *.* TO narrow")
+        query = "SELECT id FROM open_orders LIMIT 1"
+        result = run("why", "--dry-run", "-", given=query, settings=settings)
+        assert result.returncode == 1
+        assert "what the view shop.open_orders calls, which needs the SHOW VIEW" in result.stderr
+        odd = run("why", "--dry-run", "-", given="SELECT odd(1)", settings=settings)
+        assert "whether odd is a function from a library, which needs SELECT" in odd.stderr
+        plain = run(
+            "why", "--dry-run", "-", given="SELECT NOW(), MAX(id) FROM orders", settings=settings
+        )
+        assert plain.returncode == 0, plain.stderr
+    finally:
+        shop.ask("DROP USER narrow")
+
+
+def test_a_name_that_hides_the_rest_of_the_line_is_read_as_the_server_does(shop: Lab) -> None:
+    trick = (
+        "SELECT 1 --\u00a0 INTO OUTFILE '/tmp/written.txt' FROM (SELECT 1 AS `\u00a0`) t",
+        "SELECT 1e5INTO OUTFILE '/tmp/written.txt'",
+        "SELECT 1 --\u00a0 , SLEEP(1) FROM (SELECT 1 AS `\u00a0`) t",
+    )
+    for query in trick:
+        assert shop.run("why", "--dry-run", "-", given=query).returncode == 2
+    assert shop.ask("SELECT 1 --\u00a0 FROM (SELECT 5 AS `\u00a0`) t")
+
+
+def test_refuses_a_query_that_the_settings_read_otherwise(shop: Lab) -> None:
+    [[mode]] = shop.ask("SELECT @@GLOBAL.sql_mode")
+    shop.ask("SET GLOBAL sql_mode = 'ANSI_QUOTES'")
+    try:
+        result = shop.run("why", "-", given="SELECT id FROM orders WHERE \"status\" = 'open'")
+        plain = shop.run("why", "--dry-run", "-", given="SELECT id FROM orders WHERE id = 1")
+    finally:
+        shop.ask(f"SET GLOBAL sql_mode = '{mode}'")
+    assert (result.returncode, "ANSI_QUOTES" in result.stderr) == (2, True)
+    assert plain.returncode == 0
+
+
+def test_an_index_is_not_rejected_for_the_last_digit_of_a_sum(shop: Lab) -> None:
+    shop.ask(
+        "CREATE TABLE loads (id INT PRIMARY KEY, state VARCHAR(20), at DATETIME, weight DOUBLE)",
+        "INSERT INTO loads SELECT id, status, created_at, CRC32(id) % 100000 / 7e0 FROM orders",
     )
     try:
-        result = shop.run("why", "-", given="SELECT id, sneaky() FROM orders LIMIT 1")
+        found = shop.why(
+            "SELECT SUM(weight), AVG(weight) FROM loads WHERE state = 'open' AND at > '2026-01-01'"
+        )
     finally:
-        shop.ask("DROP FUNCTION sneaky")
-    assert result.returncode == 1
-    assert "READ ONLY transaction" in result.stderr
+        shop.ask("DROP TABLE loads")
+    assert best(found)["verdict"] == "faster"
+    assert best(found)["indexes"][0]["columns"][:2] == ["state", "at"]
+    results = {one["result"] for one in found["variants"]}
+    assert results <= {"same result", "same result, rounded otherwise in the last digits", None}
+
+
+@contextmanager
+def held(shop: Lab, statement: str) -> Iterator[None]:
+    """Another session with a transaction that is open and holds on to its tables."""
+    with shop.connect() as connection, connection.cursor() as cursor:
+        cursor.execute("BEGIN")
+        cursor.execute(statement)
+        cursor.fetchall()
+        yield
+
+
+def test_names_what_stays_behind_another_session(shop: Lab) -> None:
+    process = start(shop, CUSTOMER, "--runs", "1000")
+    wait_for(lambda: indexes_of(shop))
+    with held(shop, "SELECT id FROM orders LIMIT 1"):
+        output, errors = process.communicate(timeout=300)
+        assert process.returncode in {1, 3}, output
+        assert "is still there (Lock wait timeout exceeded" in errors + output
+        [statement] = [
+            one.rpartition("or ")[2]
+            for one in (errors + output).splitlines()
+            if "slowtrial_1 on orders is still there" in one
+        ]
+    shop.ask(statement)
+    rest = shop.why("SELECT 1")
+    assert all("removed what an earlier run left" in one for one in rest["notes"])
     shop.reset()
+
+
+def test_an_index_that_could_not_be_made_is_a_gap(shop: Lab) -> None:
+    with held(shop, "SELECT id FROM payments LIMIT 1"):
+        found = shop.why("SELECT id FROM payments WHERE amount = 5", code=3)
+    assert found["variants"][0]["verdict"] == "refused"
+    assert "payments (amount) was not tried: Lock wait timeout" in found["incomplete"][0]
+
+
+def indexes_of(shop: Lab) -> list[Any]:
+    return shop.ask(
+        "SELECT index_name FROM information_schema.statistics"
+        " WHERE table_schema = 'shop' AND LEFT(index_name, 10) = 'slowtrial_'"
+    )
+
+
+def test_another_database_in_the_log_is_named(shop: Lab) -> None:
+    found = shop.why("USE other; SELECT 1", "--dry-run")
+    assert "USE other is left out: it runs in shop" in found["notes"]
+
+
+def test_refuses_a_table_on_another_server(shop: Lab) -> None:
+    if not shop.is_mariadb:
+        pytest.skip("MySQL has to be started with it")
+    shop.ask("INSTALL SONAME 'ha_federatedx'")
+    try:
+        shop.ask(
+            "CREATE TABLE far ENGINE = FEDERATED"
+            f" CONNECTION = 'mysql://root:{shop.password}@127.0.0.1:3306/shop/digits'",
+            "CREATE VIEW near AS SELECT * FROM far",
+        )
+        for query in ("SELECT * FROM far", "SELECT * FROM near"):
+            result = shop.run("why", "--dry-run", "-", given=query)
+            assert result.returncode == 1
+            assert "shop.far is a table on another server" in result.stderr
+            assert shop.password not in result.stderr
+    finally:
+        shop.ask("DROP VIEW IF EXISTS near", "DROP TABLE IF EXISTS far")
+        shop.ask("UNINSTALL SONAME 'ha_federatedx'")
 
 
 def test_refuses_functions_from_a_library(shop: Lab) -> None:
@@ -115,7 +291,7 @@ def test_refuses_functions_from_a_library(shop: Lab) -> None:
     )
     result = shop.run("why", "-", given=f"SELECT `{name}`(1)")
     assert result.returncode == 2
-    assert f"{name}() is loaded into the server from a file" in result.stderr
+    assert f"{name}() comes from a library" in result.stderr
 
 
 def test_joins_get_an_index_on_the_side_that_is_read(shop: Lab) -> None:
@@ -375,6 +551,22 @@ def test_a_signal_while_an_index_is_made_removes_it(shop: Lab) -> None:
     shop.reset()
 
 
+def test_a_session_that_is_ended_is_gone(shop: Lab) -> None:
+    """Otherwise what it was making could appear after everything was removed."""
+    with Server(parse(shop.address), shop.password, 60) as server, shop.connect() as other:
+        with other.cursor() as cursor:
+            cursor.execute("SELECT CONNECTION_ID()")
+            [[session]] = cursor.fetchall()
+        for _ in range(20):
+            server.stop_reading()
+            server.read("SELECT COUNT(*) FROM orders")
+            reader = server._reader_id
+            server.stop_reading()
+            sessions = {row[0] for row in shop.ask("SELECT id FROM information_schema.processlist")}
+            assert session in sessions
+            assert reader not in sessions
+
+
 def test_one_run_at_a_time(shop: Lab) -> None:
     process = start(shop, SLOW, "--limit", "5")
     wait_for(lambda: running(shop, "a.total < b.total"))
@@ -401,11 +593,12 @@ def test_refuses_without_the_mark(shop: Lab) -> None:
     assert "was marked as a copy on another server" in moved.stderr
     assert "is not marked as a copy" in missing.stderr
     assert (moved.returncode, missing.returncode, dry.returncode) == (1, 1, 1)
-    assert "Nothing was marked" in looked.stdout
+    assert looked.stdout == "Nothing was marked\n"
     assert (wrong.returncode, unasked.returncode) == (1, 2)
     assert "--confirm shop is needed" in unasked.stderr
     assert done.stdout == "shop is marked as a copy, in its table slowtrial_copy\n"
     assert shop.ask("SELECT made_for, made_in FROM slowtrial_copy") == kept
+    shop.reset()
 
 
 def test_refuses_a_server_that_others_depend_on(shop: Lab) -> None:
@@ -417,7 +610,7 @@ def test_refuses_a_server_that_others_depend_on(shop: Lab) -> None:
         shop.ask("SET GLOBAL read_only = 0")
     assert (result.returncode, marking.returncode) == (1, 1)
     assert "the server is read only, as a replica is" in result.stderr
-    assert "this is not marked as a copy" in marking.stderr
+    assert "nothing is changed here: the server is read only" in marking.stderr
     system = run(
         "prepare",
         "--confirm",
@@ -430,7 +623,7 @@ def test_refuses_a_server_that_others_depend_on(shop: Lab) -> None:
     assert "belongs to the server itself" in system.stderr
 
 
-def test_a_modest_user_is_enough_and_gaps_are_named(shop: Lab) -> None:
+def test_a_modest_user_can_do_the_work(shop: Lab) -> None:
     shop.ask(
         "CREATE USER modest IDENTIFIED BY 'modest-password'",
         "GRANT ALL ON shop.* TO modest",
@@ -440,14 +633,15 @@ def test_a_modest_user_is_enough_and_gaps_are_named(shop: Lab) -> None:
             "SLOWTRIAL_COPY": shop.address.replace("root@", "modest@"),
             "SLOWTRIAL_PASSWORD": "modest-password",
         }
-        looked = run("prepare", "--dry-run", settings=settings)
-        result = run("why", "-", settings=settings, given=CUSTOMER)
+        refused = run("why", "-", settings=settings, given=CUSTOMER)
+        result = run("why", "--allow-unknown", "-", settings=settings, given=CUSTOMER)
     finally:
         shop.ask("DROP USER modest")
-    assert "Not known: whether others are connected" in looked.stdout
+    assert refused.returncode == 1
+    assert "or say with --allow-unknown that this server stands alone" in refused.stderr
     assert result.returncode == 0, result.stderr
     assert "takes an unknown size" in result.stdout
-    assert "not checked whether the query calls a function that is loaded" in result.stdout
+    assert "Note: not known whether the server is a replica" in result.stdout
 
 
 def test_messages_when_the_server_says_no(shop: Lab) -> None:

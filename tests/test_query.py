@@ -3,7 +3,7 @@ import time
 import pytest
 
 from slowtrial.errors import UsageError
-from slowtrial.query import functions, read, variables
+from slowtrial.query import calls, clash, lists, names, read, variables
 
 
 @pytest.mark.parametrize(
@@ -82,6 +82,13 @@ def test_keeps_the_clock_of_the_log_and_tells_what_it_left_out() -> None:
         ("select *\nfrom t\nwhere a = ?", "line 3 has the placeholder ?"),
         ("select * from t where a = :id", "line 1 has the placeholder :id"),
         ("select * from t where a = %s", "line 1 has the placeholder %s"),
+        ("select 1e5into @a", "INTO writes"),
+        ("select 1.5into @a", "INTO writes"),
+        ("select .5into @a", "INTO writes"),
+        ("select 1.into @a", "INTO writes"),
+        ("select 1 --\u00a0 into @a from (select 1 as `\u00a0`) t", "INTO writes"),
+        ("select 1 --\u2003 , sleep(1)", "SLEEP() cannot be tried"),
+        ("select \\Ninto @a", "a backslash outside of a text"),
         ("select 'a", "ends inside a string"),
         ("select 1 /* a", "ends inside a string"),
         ("select '" + "a" * 1024 * 1024 + "'", "longer than 1 MiB"),
@@ -99,7 +106,13 @@ def test_a_word_in_a_string_or_a_name_is_no_reason_to_refuse() -> None:
 
 
 def test_finds_functions_and_variables() -> None:
-    assert functions("select Now(), `odd`(1), count (*) from t") == {"now", "odd", "count"}
+    assert calls("select Now(), `odd`(1), count (*), a.`f`(2) from t where b in (1)") == {
+        ("", "now"),
+        ("", "odd"),
+        ("", "count"),
+        ("a", "f"),
+        ("", "in"),
+    }
     assert variables("select @a, @b := 1, @@version, @c") == {"@a", "@c"}
 
 
@@ -107,3 +120,39 @@ def test_a_long_query_is_read_in_no_time() -> None:
     started = time.process_time()
     read(" or ".join(["select * from t where a = 1", *(f"a = {one}" for one in range(50_000))]))
     assert time.process_time() - started < 20
+
+
+def test_a_space_that_only_looks_like_one_is_part_of_a_name() -> None:
+    assert names("select a\u00a0b from `c d`") == {"select", "a\u00a0b", "from", "c d"}
+    assert calls("select x\u00a0(1)") == {("", "x\u00a0")}
+
+
+def test_names_with_columns_are_no_functions() -> None:
+    sql = (
+        "with recursive q (a) as (select f(1)), `r` (b, c) as (select 1)"
+        " select * from (select 1) d (x)"
+    )
+    assert lists(sql) == {"q", "r", "d"}
+
+
+@pytest.mark.parametrize(
+    ("sql", "modes", "word"),
+    [
+        ('select 1 from t where "state" = 1', {"ANSI_QUOTES"}, "ANSI_QUOTES"),
+        ("select a || b", {"PIPES_AS_CONCAT"}, "PIPES_AS_CONCAT"),
+        ("select 'a\\\\'", {"NO_BACKSLASH_ESCAPES"}, "NO_BACKSLASH_ESCAPES"),
+        ("select not a between 1 and 2", {"HIGH_NOT_PRECEDENCE"}, "HIGH_NOT_PRECEDENCE"),
+        ("select 1", {"ORACLE"}, "ORACLE"),
+        ("select 'a' or b", {"ANSI", "ANSI_QUOTES", "PIPES_AS_CONCAT", "IGNORE_SPACE"}, ""),
+        ('select "a", c || d, not e', {"STRICT_TRANS_TABLES"}, ""),
+    ],
+)
+def test_stops_where_the_server_reads_it_otherwise(sql: str, modes: set[str], word: str) -> None:
+    assert clash(sql, modes).startswith(word)
+    assert bool(clash(sql, modes)) is bool(word)
+
+
+def test_remembers_the_database_of_the_log() -> None:
+    assert read("use `my shop`; select 1").database == "my shop"
+    with pytest.raises(UsageError):
+        read("use a b; select 1")
