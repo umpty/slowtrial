@@ -1,6 +1,7 @@
 """A terminal that closes during a run, on every image."""
 
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -10,11 +11,8 @@ from collections.abc import Callable
 import pytest
 from tests.lab import SCRIPT, Lab
 
-if sys.platform == "win32":
-    pytest.skip("Windows has other terminals", allow_module_level=True)
-
-import pty
-import select
+pty = pytest.importorskip("pty", reason="Windows has other terminals")
+assert sys.platform != "win32"
 
 QUERY = "SELECT id FROM orders WHERE customer_id = 77 AND status = 'open' ORDER BY created_at"
 MOMENTS = (0.0, 0.1, 0.4, 1.0)

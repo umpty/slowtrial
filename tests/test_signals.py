@@ -10,6 +10,8 @@ from slowtrial.cli import code_of
 from slowtrial.errors import StopError, UsageError
 from slowtrial.signals import Signals, Stopped
 
+SIGHUP = getattr(signal, "SIGHUP", 0)
+
 
 @pytest.fixture
 def left(monkeypatch: pytest.MonkeyPatch) -> list[int]:
@@ -112,7 +114,7 @@ def test_a_later_signal_ends_it_and_names_what_is_left(
     assert "index slowtrial_1 on orders may still be there" in capfd.readouterr().err
 
 
-@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="Windows has no such signal")
+@pytest.mark.skipif(not SIGHUP, reason="Windows has no such signal")
 def test_a_terminal_that_is_gone_is_in_no_hurry(
     left: list[int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -123,19 +125,19 @@ def test_a_terminal_that_is_gone_is_in_no_hurry(
     def work() -> None:
         with signals.held():
             for _ in range(3):
-                signals.receive(signal.SIGHUP)
+                signals.receive(SIGHUP)
 
-    assert (ended(work), left) == (signal.SIGHUP, [])
+    assert (ended(work), left) == (SIGHUP, [])
 
 
-@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="Windows has no such signal")
+@pytest.mark.skipif(not SIGHUP, reason="Windows has no such signal")
 def test_nohup_is_respected() -> None:
-    before = {one: signal.getsignal(one) for one in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+    before = {one: signal.getsignal(one) for one in (SIGHUP, signal.SIGINT, signal.SIGTERM)}
     try:
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(SIGHUP, signal.SIG_IGN)
         signals = Signals()
         signals.watch()
-        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+        assert signal.getsignal(SIGHUP) is signal.SIG_IGN
         assert signal.getsignal(signal.SIGTERM) == signals.receive
     finally:
         for one, handler in before.items():
