@@ -1,2 +1,1 @@
-def greet(name: str) -> str:
-    return f"hello, {name}"
+"""Explains why a MySQL or MariaDB query is slow and proves on a copy whether an index helps."""
