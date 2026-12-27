@@ -13,7 +13,7 @@ uv tool install git+https://github.com/umpty/slowtrial@release
 uv tool upgrade slowtrial
 ```
 
-[uv](https://docs.astral.sh/uv/) 0.14 or newer brings the right Python with it.
+[uv](https://docs.astral.sh/uv/) 0.13.7 or newer brings the right Python with it.
 
 ## Usage
 
