@@ -128,8 +128,11 @@ def test_a_space_that_only_looks_like_one_is_part_of_a_name() -> None:
 
 
 def test_names_with_columns_are_no_functions() -> None:
-    parts = "with recursive q (a) as (select f(1)), `r` (b, c) as (select 1)"
-    assert lists(f"{parts} table (select 1) d (x)") == {"q", "r", "d"}
+    sql = (
+        "with recursive q (a) as (select f(1)), `r` (b, c) as (select 1)"
+        " select * from (select 1) d (x)"
+    )
+    assert lists(sql) == {"q", "r", "d"}
 
 
 @pytest.mark.parametrize(

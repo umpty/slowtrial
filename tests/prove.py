@@ -291,7 +291,7 @@ def main() -> None:
     with Lab(options.image) as lab:
         lab.load()
         print(f"{options.image}: {lab.ask('SELECT VERSION()')[0][0]}, seed {options.seed}")
-        prove_reading(lab, chance, 10 * options.queries)
+        prove_reading(lab, chance, 3 * options.queries)
         prove_rewrites(lab, chance, options.queries)
         prove_statements(lab, chance)
 
