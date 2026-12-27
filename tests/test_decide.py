@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import cast
 
 import pytest
+from pymysql.err import OperationalError
 from tests.made import reading, shop
 
 from slowtrial.address import parse
@@ -19,7 +20,7 @@ from slowtrial.query import Query
 from slowtrial.report import lines
 from slowtrial.schema import Part
 from slowtrial.server import Reading, Row, Server
-from slowtrial.trial import Options, Trial, Verdict
+from slowtrial.trial import Options, Result, Trial, Verdict, is_rounding
 
 QUERY = "SELECT id FROM orders WHERE customer_id = 5"
 WHOLE = reading(100_000, 1000, seconds=1)
@@ -45,6 +46,11 @@ class Scripted:
         self.indexes: dict[str, str] = {}
         self.visible: set[str] = set()
         self.said: list[str] = []
+        self.stuck: set[str] = set()
+        self.fetched: dict[bool, tuple[list[int], list[tuple[bytes | None, ...]]]] = {
+            False: ([], []),
+            True: ([], []),
+        }
 
     def ask(self, sql: str, _: object = ()) -> list[Row]:
         self.said.append(sql)
@@ -54,9 +60,12 @@ class Scripted:
         elif "ALTER INDEX" in sql:
             change = self.visible.discard if "INVISIBLE" in sql else self.visible.add
             change(words[3])
-        elif "index_name, %s" in sql or "LEFT(index_name" in sql:
+        elif sql.startswith("DROP INDEX") and words[1] not in self.stuck:
+            del self.indexes[words[1]]
+        elif sql.startswith("DROP INDEX"):
+            raise OperationalError(1205, "Lock wait timeout exceeded")
+        elif "LEFT(index_name" in sql:
             left = [{"table_name": "orders", "index_name": name} for name in self.indexes]
-            self.indexes = {}
             return cast(list[Row], left)
         return []
 
@@ -77,6 +86,9 @@ class Scripted:
 
     read_inside = read
 
+    def fetch(self, _: str) -> tuple[list[int], list[tuple[bytes | None, ...]]]:
+        return self.fetched[bool(self.visible)]
+
     def explain(self, how: str, _: str) -> list[dict[str, str]]:
         if how == self.discard:
             return [{"explain": "-> Table scan on orders (actual time=1..1 rows=5 loops=1)"}]
@@ -89,9 +101,10 @@ class Scripted:
 
 
 def tried(
-    answer: Answer, options: Options | None = None, sql: str = QUERY
+    answer: Answer, options: Options | None = None, sql: str = QUERY, stuck: str = ""
 ) -> tuple[Trial, Scripted]:
     scripted = Scripted(answer)
+    scripted.stuck = {stuck}
     trial = Trial(cast(Server, scripted), sql, options or Options(runs=5), lambda _: None)
     trial.tables = shop()
     trial.run()
@@ -238,10 +251,73 @@ def test_what_is_made_is_removed_when_something_goes_wrong() -> None:
     trial.tables = shop()
     with pytest.raises(StopError):
         trial.run()
-    assert scripted.said[-1] == "DROP INDEX `slowtrial_1` ON `orders`"
+    assert "DROP INDEX `slowtrial_1` ON `orders`" in scripted.said
+    assert scripted.indexes == {}
 
 
 def test_many_rows_are_left_in_the_server() -> None:
     many = reading(100_000, 1000, returned=50_000)
     trial, _ = tried(lambda *_: many)
     assert trial.found.leaves_rows
+
+
+def test_an_index_cannot_have_another_result() -> None:
+    other = reading(10, 10, seconds=0.01, content=7)
+    trial, _ = tried(lambda _, seen: other if seen else WHOLE)
+    assert trial.found.variants[0].result is Result.OPEN
+    assert trial.found.best is trial.found.variants[0]
+
+
+def test_what_cannot_be_removed_is_a_gap_with_the_way_to_remove_it() -> None:
+    trial, _ = tried(lambda _, seen: FEW if seen else WHOLE, stuck="slowtrial_1")
+    [gap] = trial.found.gaps
+    assert gap == (
+        "index slowtrial_1 on orders is still there (Lock wait timeout exceeded (1205)): "
+        "the next run removes it, or DROP INDEX `slowtrial_1` ON `orders`"
+    )
+
+
+def test_an_error_names_what_it_leaves_behind() -> None:
+    def answer(_: str, seen: frozenset[str]) -> Reading:
+        if seen:
+            raise StopError("the server is gone")
+        return WHOLE
+
+    with pytest.raises(StopError) as error:
+        tried(answer, stuck="slowtrial_1")
+    [note] = error.value.__notes__
+    assert note.startswith("index slowtrial_1 on orders is still there")
+
+
+def test_a_rewrite_that_adds_nothing_to_an_index_is_left_out() -> None:
+    sql = "SELECT total FROM orders WHERE customer_id = 5 AND DATE(created_at) >= '2026-01-02'"
+
+    def answer(text: str, seen: frozenset[str]) -> Reading:
+        if not seen:
+            return WHOLE if "DATE(" in text else reading(99_000, 1000, seconds=1)
+        return reading(10, 10, seconds=0.01 if "DATE(" in text else 0.0099)
+
+    trial, _ = tried(answer, sql=sql)
+    assert trial.found.best is not None
+    assert trial.found.best.rewrite is None
+
+
+ROWS = [(b"a", b"74864.19879999991"), (b"b", None)]
+
+
+@pytest.mark.parametrize(
+    ("kinds", "rows", "is_same"),
+    [
+        ([253, 5], [(b"a", b"74864.19879999994"), (b"b", None)], True),
+        ([253, 5], [(b"b", None), (b"a", b"74864.19879999994")], True),
+        ([253, 5], [(b"a", b"74864.1989"), (b"b", None)], False),
+        ([253, 5], [(b"a", b"74864.19879999994"), (b"c", None)], False),
+        ([253, 5], [(b"a", b"74864.19879999994"), (b"b", b"0")], False),
+        ([253, 5], [(b"a", b"74864.19879999994")], False),
+        ([253, 246], [(b"a", b"74864.19879999994"), (b"b", None)], False),
+    ],
+)
+def test_only_the_last_digits_of_floating_point_are_rounding(
+    kinds: list[int], rows: list[tuple[bytes | None, ...]], *, is_same: bool
+) -> None:
+    assert is_rounding((kinds, list(ROWS)), (kinds, rows)) is is_same

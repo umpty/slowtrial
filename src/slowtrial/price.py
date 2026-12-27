@@ -41,7 +41,7 @@ def size(server: Server, table: str, name: str) -> int | None:
 
 
 def measure(server: Server, table: Table, new: Sequence[NewIndex]) -> Price | str:
-    """Measures, or tells why that did not work."""
+    """Measures, or tells why that did not work. The table that it makes is left to the caller."""
     names = [one.name for one in table.columns.values() if not one.is_generated]
     copy = named(COPY, SCRATCH, names, names, table.name)
     times: dict[bool, list[float]] = {False: [], True: []}
@@ -59,6 +59,4 @@ def measure(server: Server, table: Table, new: Sequence[NewIndex]) -> Price | st
         rows = int(server.value(named("SELECT COUNT(*) FROM {}", SCRATCH)) or 0)
     except pymysql.MySQLError as error:
         return said(error)
-    finally:
-        server.ask(named("DROP TABLE IF EXISTS {}", SCRATCH))
     return Price(table.name, rows, min(times[False]), min(times[True]))

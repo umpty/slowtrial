@@ -15,7 +15,7 @@ lazy from pymysql import MySQLError
 
 from slowtrial.clean import clean
 from slowtrial.errors import StopError, UsageError
-lazy from slowtrial import marker, plan, query, slowlog
+lazy from slowtrial import marker, plan, query, reach, slowlog
 lazy from slowtrial.address import FORM, parse
 lazy from slowtrial.document import document
 lazy from slowtrial.ideas import NewIndex
@@ -132,12 +132,21 @@ def arguments() -> argparse.ArgumentParser:
             "Also read from SLOWTRIAL_COPY. The password is read from SLOWTRIAL_PASSWORD",
         )
 
+    def takes_unknown(one: argparse.ArgumentParser) -> None:
+        one.add_argument(
+            "--allow-unknown",
+            action="store_true",
+            help="go on when a privilege is missing to see whether the server stands alone, "
+            "or what a query calls",
+        )
+
     prepare = command("prepare", "Mark a database as a copy that may be changed.")
     takes_copy(prepare)
     prepare.add_argument(
         "--confirm", metavar="name", help="the name of the database, instead of typing it"
     )
     prepare.add_argument("--dry-run", action="store_true", help="only look, and mark nothing")
+    takes_unknown(prepare)
 
     why = command("why", "Tell why a query is slow, and try on the copy what helps.")
     takes_copy(why)
@@ -174,8 +183,17 @@ def arguments() -> argparse.ArgumentParser:
         "--show-values", action="store_true", help="print a rewritten query with its values"
     )
     why.add_argument(
-        "--dry-run", action="store_true", help="only explain: run nothing and make no index"
+        "--dry-run",
+        action="store_true",
+        help="only explain: make no index and time nothing. The server can work out parts of "
+        "a query while it explains",
     )
+    why.add_argument(
+        "--run-functions",
+        action="store_true",
+        help="allow a query that calls stored functions, which can do more than read",
+    )
+    takes_unknown(why)
     why.add_argument("--json", action="store_true", help="one JSON document")
     why.add_argument("--quiet", action="store_true", help="no progress")
 
@@ -232,7 +250,6 @@ def connect(options: argparse.Namespace, limit: float) -> Server:
 
 
 def run_prepare(options: argparse.Namespace) -> tuple[str, int]:
-
     with connect(options, 60) as server:
         schema = server.address.schema
         found = marker.look_around(server)
@@ -243,20 +260,18 @@ def run_prepare(options: argparse.Namespace) -> tuple[str, int]:
             ),
             *(f"Not known: {clean(one)}" for one in found.unknown),
         ]
-        if found.refusals:
-            sys.stderr.write("\n".join(about) + "\n")
-            raise StopError(f"this is not marked as a copy: {'; '.join(found.refusals)}")
+        sys.stderr.write("\n".join(about) + "\n")
+        marker.alone(server, allows_unknown=options.allow_unknown)
         if options.dry_run:
-            return "\n".join([*about, "Nothing was marked"]) + "\n", DONE
+            return "Nothing was marked\n", DONE
         typed = options.confirm
         if typed is None:
             if not sys.stdin or not sys.stdin.isatty():
                 raise UsageError(f"--confirm {schema} is needed where nobody can type it")
-            sys.stderr.write("\n".join(about) + "\n")
             sys.stderr.write(
                 "Indexes will be made and removed in it, and queries run at full load.\n"
+                f"Type {clean(schema)} to confirm that it is a copy: "
             )
-            sys.stderr.write(f"Type {clean(schema)} to confirm that it is a copy: ")
             sys.stderr.flush()
             typed = sys.stdin.readline().strip()
         if typed != schema:
@@ -267,7 +282,6 @@ def run_prepare(options: argparse.Namespace) -> tuple[str, int]:
 
 
 def run_why(options: argparse.Namespace) -> tuple[str, int]:
-
     asked = query.read(read_text(options.query))
     production = plan.pasted(read_text(str(options.plan))) if options.plan else None
     progress = Progress(is_shown=not options.quiet)
@@ -275,12 +289,11 @@ def run_why(options: argparse.Namespace) -> tuple[str, int]:
         progress("connecting")
         with connect(options, options.limit) as server:
             marker.require(server)
+            around = marker.alone(server, allows_unknown=options.allow_unknown)
             marker.lock(server)
-            notes = [
-                f"removed what an earlier run left: {one}"
-                for one in marker.clean_up(server, SCRATCH, PREFIX)
-            ]
-            notes += check_functions(server, asked)
+            notes = [f"not known {one}" for one in around.unknown]
+            notes += remains(server, is_dry=options.dry_run)
+            notes += check(server, asked, options)
             server.set_now(asked.now if asked.now is not None else server.now)
             trial = Trial(
                 server,
@@ -290,8 +303,6 @@ def run_why(options: argparse.Namespace) -> tuple[str, int]:
             )
             found = trial.run()
             notes += notes_on(found, trial.tables)
-            if server.modes:
-                notes.append(f"the query runs without sql_mode {', '.join(server.modes)}")
             if production:
                 notes += [
                     f"the plan differs from the one given, {one}"
@@ -307,18 +318,46 @@ def run_why(options: argparse.Namespace) -> tuple[str, int]:
         progress("")
 
 
-def check_functions(server: Server, asked: query.Query) -> list[str]:
+def remains(server: Server, *, is_dry: bool) -> list[str]:
+    """Removes what an earlier run left, or only names it."""
+    if is_dry:
+        return [
+            f"left by an earlier run, and removed by the next one without --dry-run: {one.text}"
+            for one in marker.leftovers(server, SCRATCH, PREFIX)
+        ]
+    gone, left = marker.clean_up(server, SCRATCH, PREFIX)
+    if left:
+        raise StopError(f"an earlier run left something: {'; '.join(left)}")
+    return [f"removed what an earlier run left: {one}" for one in gone]
 
-    called = query.functions(asked.text)
-    loaded = server.loaded_functions()
-    notes: list[str] = []
-    if loaded is None:
-        notes.append("not checked whether the query calls a function that is loaded from a file")
-    elif called & loaded:
+
+def check(server: Server, asked: query.Query, options: argparse.Namespace) -> list[str]:
+    """Stops at a query that reaches further than the tables of the copy."""
+    if problem := query.clash(asked.text, set(str(server.variable("sql_mode")).split(","))):
+        raise UsageError(f"the server has sql_mode {problem}")
+    found = reach.follow(server, asked.text)
+    if found.loaded:
         raise UsageError(
-            f"{min(called & loaded)}() is loaded into the server from a file, "
-            "and nothing holds it back from writing"
+            f"{min(found.loaded)}() comes from a library, and nothing holds back what it does"
         )
+    if found.remote:
+        raise StopError(f"{min(found.remote)} is a table on another server, which is no copy")
+    called = ", ".join(f"{one}()" for one in sorted(found.functions))
+    if called and not options.run_functions:
+        raise UsageError(
+            f"the query calls {called}, and a stored function can change settings and write "
+            "files, also while it is only explained: --run-functions allows that"
+        )
+    if found.unknown and not options.allow_unknown:
+        raise StopError(
+            f"not known {'; not known '.join(found.unknown)}. Give the privilege, "
+            "or go on with --allow-unknown"
+        )
+    notes = [f"not known {one}" for one in found.unknown]
+    if called:
+        notes.append(f"{called} ran as part of the query, and what it does beside is not undone")
+    if asked.database and asked.database != server.address.schema:
+        notes.append(f"USE {asked.database} is left out: it runs in {server.address.schema}")
     if unset := sorted(query.variables(asked.text)):
         notes.append(f"{', '.join(unset)} has no value here, and counts as NULL")
     return notes
@@ -349,7 +388,10 @@ def run_log(options: argparse.Namespace) -> tuple[str, int]:
     if options.example is not None:
         if options.example > len(shapes):
             raise StopError(f"there are {len(shapes)} shapes")
-        return shapes[options.example - 1].example + "\n", DONE
+        chosen = shapes[options.example - 1]
+        if chosen.text == slowlog.DAMAGED:
+            raise StopError("the queries of this shape are cut off or damaged, there is no example")
+        return chosen.example + "\n", DONE
     if options.json:
         return json.dumps(slowlog.document(log, shapes[: options.top])) + "\n", code
     return "\n".join(slowlog.lines(log, shapes, options.top)) + "\n", code
@@ -363,7 +405,10 @@ def run(options: argparse.Namespace) -> tuple[str, int]:
     try:
         return RUNS[options.command](options)
     except MySQLError as error:
-        raise StopError(f"the server says: {said(error)}") from None
+        stop = StopError(f"the server says: {said(error)}")
+        for one in getattr(error, "__notes__", ()):
+            stop.add_note(one)
+        raise stop from None
 
 
 def watch_signals() -> None:
@@ -378,6 +423,12 @@ def watch_signals() -> None:
     watched = [getattr(signal, name) for name in names if hasattr(signal, name)]
     for one in watched:
         signal.signal(one, stop)
+
+
+def complain(error: BaseException, text: str) -> None:
+    """Writes what went wrong, and what is left behind because of it."""
+    for one in (text, *getattr(error, "__notes__", ())):
+        sys.stderr.write(f"{PROGRAM}: {clean(one)}\n")
 
 
 def main() -> int:
@@ -396,13 +447,13 @@ def main() -> int:
         finally:
             sys.stdout.flush()
     except UsageError as error:
-        sys.stderr.write(f"{PROGRAM}: {clean(str(error))}\n")
+        complain(error, str(error))
         return WRONG_USAGE
     except StopError as error:
-        sys.stderr.write(f"{PROGRAM}: {clean(str(error))}\n")
+        complain(error, str(error))
         return FAILED
     except Stopped as stopped:
-        sys.stderr.write(f"{PROGRAM}: stopped\n")
+        complain(stopped, "stopped")
         return SIGNALLED + stopped.number
     except OSError as error:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())

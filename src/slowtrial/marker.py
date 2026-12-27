@@ -1,17 +1,22 @@
 """Decides whether a database is a copy that may be changed."""
 
+import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import blake2b
 
 import pymysql
 
+from slowtrial.address import is_here
 from slowtrial.errors import StopError
-from slowtrial.server import Row, Server, named, said
+from slowtrial.server import Row, Server, named, number_of, said
 
 MARKER = "slowtrial_copy"
 NO_TABLE = 1146
+SYNTAX = 1064
 DUMPS = {"binlog dump", "binlog dump gtid"}
 SYSTEM = {"mysql", "sys", "information_schema", "performance_schema"}
+YES = {1, "1", "ON", "YES", "DEFAULT"}
 
 
 @dataclass(slots=True)
@@ -24,31 +29,14 @@ class Surroundings:
     bytes: int = 0
 
 
-def identity(server: Server) -> str:
-    """What stays the same for one server and is lost when its data is loaded into another."""
-    for name in ("server_uuid", "server_uid"):
-        if known := server.variable(name):
-            return str(known)
-    rest = [server.variable(name) for name in ("hostname", "port", "datadir")]
-    return "|".join(map(str, rest))
-
-
 def look_around(server: Server) -> Surroundings:
     found = Surroundings()
     if server.address.schema.lower() in SYSTEM:
         found.refusals.append(f"{server.address.schema} belongs to the server itself")
-    if server.variable("read_only") in {1, "ON"}:
+    if server.variable("read_only") in YES:
         found.refusals.append("the server is read only, as a replica is")
-    if server.variable("wsrep_on") in {1, "ON"}:
-        found.refusals.append("the server is part of a cluster")
-    if replicates(server, found):
-        found.refusals.append("the server is a replica of another one")
-    sessions = server.ask("SHOW PROCESSLIST")
-    if any(str(one["command"]).lower() in DUMPS for one in sessions):
-        found.refusals.append("other servers replicate from this one")
-    if not sees_all(server):
-        found.unknown.append("whether others are connected, which needs the PROCESS privilege")
-    found.others = sum(is_other(one, server) for one in sessions)
+    for check in (find_cluster, find_group, find_source, find_replicas):
+        check(server, found)
     size = server.value(
         "SELECT SUM(data_length + index_length) FROM information_schema.tables"
         " WHERE table_schema = %s",
@@ -58,40 +46,127 @@ def look_around(server: Server) -> Surroundings:
     return found
 
 
+def find_cluster(server: Server, found: Surroundings) -> None:
+    """Galera, also when it is switched off for a moment, and NDB."""
+    provider = str(server.variable("wsrep_provider") or "none")
+    if server.variable("wsrep_on") in YES or provider.lower() != "none":
+        found.refusals.append("the server is part of a Galera cluster")
+    engines = server.ask("SELECT engine, support FROM information_schema.engines")
+    if any(str(one["engine"]).lower() == "ndbcluster" and one["support"] in YES for one in engines):
+        found.refusals.append("the server is part of an NDB cluster")
+
+
+def find_group(server: Server, found: Surroundings) -> None:
+    """Group Replication, which has this variable as soon as its plugin is there."""
+    if server.is_mariadb or server.variable("group_replication_group_name") is None:
+        return
+    what = "whether the server is in a replication group"
+    if server.variable("performance_schema") not in YES:
+        found.unknown.append(f"{what}: performance_schema is off")
+        return
+    try:
+        members = server.ask(
+            "SELECT member_state FROM performance_schema.replication_group_members"
+            " WHERE member_id <> ''"
+        )
+    except pymysql.MySQLError as error:
+        found.unknown.append(f"{what}, which needs SELECT on performance_schema: {said(error)}")
+        return
+    if any(one["member_state"] != "OFFLINE" for one in members):
+        found.refusals.append("the server is part of a replication group")
+
+
+def find_source(server: Server, found: Surroundings) -> None:
+    """Whether it is a replica. MariaDB shows a named connection only when all are asked for."""
+    words = ["ALL SLAVES"] if server.is_mariadb else ["REPLICA", "SLAVE"]
+    for one in words:
+        try:
+            if server.ask(f"SHOW {one} STATUS"):
+                found.refusals.append("the server is a replica of another one")
+        except pymysql.MySQLError as error:
+            if number_of(error) == SYNTAX and one != words[-1]:
+                continue
+            privilege = "REPLICA MONITOR" if server.is_mariadb else "REPLICATION CLIENT"
+            found.unknown.append(
+                f"whether the server is a replica, which needs {privilege}: {said(error)}"
+            )
+        return
+
+
+def find_replicas(server: Server, found: Surroundings) -> None:
+    sessions = server.ask("SHOW PROCESSLIST")
+    found.others = sum(is_other(one, server) for one in sessions)
+    if any(str(one["command"]).lower() in DUMPS for one in sessions):
+        found.refusals.append("other servers replicate from this one")
+    if not sees_all(server):
+        found.unknown.append(
+            "whether other servers replicate from this one, which needs the PROCESS privilege"
+        )
+
+
 def is_other(session: Row, server: Server) -> bool:
     return session["db"] == server.address.schema and session["info"] != "SHOW PROCESSLIST"
 
 
 def sees_all(server: Server) -> bool:
-    grants = " ".join(str(cell) for row in server.ask("SHOW GRANTS") for cell in row.values())
-    return "PROCESS" in grants or "ALL PRIVILEGES ON *.*" in grants
-
-
-def replicates(server: Server, found: Surroundings) -> bool:
-    problem = ""
-    for words in ("REPLICA", "SLAVE"):
-        try:
-            return bool(server.ask(f"SHOW {words} STATUS"))
-        except pymysql.MySQLError as error:
-            problem = said(error)
-    found.unknown.append(f"whether the server is a replica: {problem}")
+    for row in server.ask("SHOW GRANTS"):
+        for cell in row.values():
+            granted = re.match(r"GRANT (.+?) ON \*\.\* TO ", str(cell))
+            if granted and {"PROCESS", "ALL PRIVILEGES"} & set(granted[1].split(", ")):
+                return True
     return False
+
+
+def alone(server: Server, *, allows_unknown: bool) -> Surroundings:
+    """Stops unless the server stands alone. Only what is not known can be allowed."""
+    found = look_around(server)
+    if found.refusals:
+        raise StopError(f"nothing is changed here: {'; '.join(found.refusals)}")
+    if found.unknown and not allows_unknown:
+        raise StopError(
+            f"not known {'; not known '.join(found.unknown)}. Give the privilege, "
+            "or say with --allow-unknown that this server stands alone"
+        )
+    return found
+
+
+def identity(server: Server) -> str:
+    """What this server is called and where it was reached."""
+    names = ("server_uuid", "server_uid", "hostname", "port", "datadir")
+    address = server.address
+    is_near = not address.is_encrypted and is_here(server.host, address)
+    where = "" if is_near else address.where
+    return "|".join([*(str(server.variable(name) or "") for name in names), where])
+
+
+def birth(server: Server) -> int:
+    """When the table of the mark was made here. A backup that is loaded makes it anew."""
+    made = server.value(
+        "SELECT UNIX_TIMESTAMP(create_time) FROM information_schema.tables"
+        " WHERE table_schema = %s AND table_name = %s",
+        (server.address.schema, MARKER),
+    )
+    return int(float(made)) if made is not None else 0
 
 
 def prepare(server: Server) -> None:
     server.ask(named("DROP TABLE IF EXISTS {}", MARKER))
-    server.ask(
-        named(
-            "CREATE TABLE {} (made_for VARCHAR(500) NOT NULL, made_in VARCHAR(64) NOT NULL,"
-            " made_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
-            MARKER,
+    try:
+        server.ask(
+            named(
+                "CREATE TABLE {} (id INT NOT NULL PRIMARY KEY, made_for VARCHAR(1000) NOT NULL,"
+                " made_in VARCHAR(64) NOT NULL, born BIGINT NOT NULL)",
+                MARKER,
+            )
         )
-    )
-    server.ask(
-        named("INSERT INTO {} (made_for, made_in) VALUES (%s, %s)", MARKER),
-        (identity(server), server.address.schema),
-    )
-    require(server)
+        server.ask(
+            named("INSERT INTO {} (id, made_for, made_in, born) VALUES (1, %s, %s, %s)", MARKER),
+            (identity(server), server.address.schema, birth(server)),
+        )
+        require(server)
+    except BaseException:
+        server.ask(named("DROP TABLE IF EXISTS {}", MARKER))
+        raise
 
 
 def require(server: Server) -> None:
@@ -100,16 +175,16 @@ def require(server: Server) -> None:
     how = f"when {schema} on {server.address.where} is a copy, run slowtrial prepare first"
     rows: list[Row] = []
     try:
-        rows = server.ask(named("SELECT made_for, made_in FROM {}", MARKER))
+        rows = server.ask(named("SELECT * FROM {}", MARKER))
     except pymysql.MySQLError as error:
-        if error.args[0] != NO_TABLE:
+        if number_of(error) != NO_TABLE:
             raise
         raise StopError(f"{schema} is not marked as a copy: {how}") from None
-    if {"made_for": identity(server), "made_in": schema} not in rows:
-        raise StopError(f"{schema} was marked as a copy on another server: {how}")
-    refusals = look_around(server).refusals
-    if refusals:
-        raise StopError(f"nothing is tried here: {refusals[0]}")
+    mark = {"id": 1, "made_for": identity(server), "made_in": schema, "born": birth(server)}
+    if rows != [mark]:
+        raise StopError(
+            f"{schema} was marked as a copy on another server or before a backup was loaded: {how}"
+        )
 
 
 def lock(server: Server) -> None:
@@ -120,23 +195,53 @@ def lock(server: Server) -> None:
     raise StopError(f"another slowtrial is working on {server.address.schema}")
 
 
-def clean_up(server: Server, table: str, prefix: str) -> list[str]:
-    """Removes what a run left behind that was killed, and tells what."""
+@dataclass(frozen=True, slots=True)
+class Leftover:
+    """Something that a run made and that is still there."""
+
+    text: str
+    removal: str
+
+
+def leftovers(server: Server, table: str, prefix: str) -> list[Leftover]:
     schema = server.address.schema
-    removed: list[str] = []
-    if server.ask(
-        "SELECT 1 FROM information_schema.tables WHERE table_schema = %s AND table_name = %s",
-        (schema, table),
-    ):
-        server.ask(named("DROP TABLE {}", table))
-        removed.append(f"table {table}")
-    left = server.ask(
+    found = [
+        Leftover(f"table {table}", named("DROP TABLE {}", table))
+        for _ in server.ask(
+            "SELECT 1 FROM information_schema.tables WHERE table_schema = %s AND table_name = %s",
+            (schema, table),
+        )
+    ]
+    rows = server.ask(
         "SELECT DISTINCT table_name, index_name FROM information_schema.statistics"
-        " WHERE table_schema = %s AND LEFT(index_name, %s) = %s",
-        (schema, len(prefix), prefix),
+        " WHERE table_schema = %s AND LEFT(index_name, %s) = %s AND table_name <> %s",
+        (schema, len(prefix), prefix, table),
     )
-    for one in left:
-        name = str(one["index_name"])
-        server.ask(named("DROP INDEX {} ON {}", name, str(one["table_name"])))
-        removed.append(f"index {name} on {one['table_name']}")
-    return removed
+    for row in rows:
+        name, owner = str(row["index_name"]), str(row["table_name"])
+        found.append(
+            Leftover(f"index {name} on {owner}", named("DROP INDEX {} ON {}", name, owner))
+        )
+    return found
+
+
+def clean_up(
+    server: Server, table: str, prefix: str, tell: Callable[[str], None] = lambda _: None
+) -> tuple[list[str], list[str]]:
+    """Removes what a run made. Looks again, and gives what went and what is still there."""
+    before = leftovers(server, table, prefix)
+    problems: dict[str, str] = {}
+    for one in before:
+        tell(f"removing {one.text}")
+        try:
+            server.ask(one.removal)
+        except pymysql.MySQLError as error:
+            problems[one.text] = said(error)
+    after = leftovers(server, table, prefix) if before else []
+    still = [one.text for one in after]
+    left = [
+        f"{one.text} is still there ({problems.get(one.text, 'it came back')}): "
+        f"the next run removes it, or {one.removal}"
+        for one in after
+    ]
+    return [one.text for one in before if one.text not in still], left

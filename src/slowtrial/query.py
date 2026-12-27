@@ -24,6 +24,7 @@ NEVER = {
     "WAIT_FOR_EXECUTED_GTID_SET",
 }
 TAIL = {"RETURNING"}
+BLANKS = " \t\n\v\f\r"
 EVERYTHING = "SELECT * FROM"
 
 
@@ -35,6 +36,7 @@ class Query:
     was: str = "SELECT"
     now: int | None = None
     notes: list[str] = field(default_factory=list)
+    database: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,12 +68,13 @@ def read(text: str) -> Query:
         raise UsageError("the query is longer than 1 MiB")
     statements = split(text)
     now = None
+    database = ""
     while len(statements) > 1:
         opening = code(statements[0])
-        if opening[0].is_word("USE"):
-            pass
+        if opening[0].is_word("USE") and opening[1:] and not opening[2:]:
+            database = bare(opening[1].text)
         elif stamp := re.fullmatch(
-            r"SET timestamp=(\d+)(?:\.\d+)?", statements[0].strip(), re.IGNORECASE
+            r"SET timestamp=(\d+)(?:\.\d+)?", statements[0], re.IGNORECASE | re.ASCII
         ):
             now = int(stamp[1])
         else:
@@ -84,24 +87,30 @@ def read(text: str) -> Query:
     query = as_select(statements[0])
     refuse(query.text)
     unlocked, was_locking = without_locks(query.text)
+    refuse(unlocked)
     notes = [*query.notes]
     if was_locking:
         notes.append("runs without the locks that it asks for")
-    return Query(unlocked, query.was, now, notes)
+    return Query(unlocked, query.was, now, notes, database)
+
+
+def bare(name: str) -> str:
+    """A name without its quotes."""
+    return name[1:-1].replace("``", "`") if name.startswith("`") else name
 
 
 def split(text: str) -> list[str]:
     found: list[str] = []
     start = 0
     end = len(text)
-    if closing := re.search(r"\\[gG]\s*\Z", text):
+    if closing := re.search(r"\\[gG]\s*\Z", text, re.ASCII):
         end = closing.start()
     for token in tokens(text[:end]):
         if token.kind is Kind.SIGN and token.text == ";":
             found.append(text[start : token.start])
             start = token.end
     found.append(text[start:end])
-    return [one.strip() for one in found if code(one)]
+    return [one.strip(BLANKS) for one in found if code(one)]
 
 
 def as_select(sql: str) -> Query:
@@ -197,29 +206,87 @@ def refuse(sql: str) -> None:
                 f"line {line_of(sql, token)} has the placeholder {token.text}: "
                 "put a real value in its place"
             )
+        if token.text == "\\":
+            raise UsageError(
+                f"line {line_of(sql, token)} has a backslash outside of a text: "
+                "write NULL in place of \\N"
+            )
         if token.is_word("INTO"):
             raise UsageError("a query with INTO writes, and only reading can be tried")
         if (
             token.kind in {Kind.WORD, Kind.NAME}
-            and token.text.strip("`").upper() in NEVER
+            and bare(token.text).upper() in NEVER
             and after is not None
             and after.text == "("
         ):
-            raise UsageError(f"{token.text.strip('`').upper()}() cannot be tried")
+            raise UsageError(f"{bare(token.text).upper()}() cannot be tried")
 
 
 def line_of(sql: str, token: Token) -> int:
     return sql.count("\n", 0, token.start) + 1
 
 
-def functions(sql: str) -> set[str]:
-    """The names that are called, in lower case."""
+def calls(sql: str) -> set[tuple[str, str]]:
+    """The names with a bracket behind them, in lower case, each with the name before its dot."""
     found = code(sql)
-    return {
-        before.text.strip("`").lower()
-        for before, after in pairwise(found)
-        if after.text == "(" and before.kind in {Kind.WORD, Kind.NAME}
-    }
+    called: set[tuple[str, str]] = set()
+    for place, (one, after) in enumerate(pairwise(found)):
+        if after.text != "(" or one.kind not in {Kind.WORD, Kind.NAME}:
+            continue
+        owner = ""
+        if place > 1 and found[place - 1].text == ".":
+            owner = bare(found[place - 2].text).lower()
+        called.add((owner, bare(one.text).lower()))
+    return called
+
+
+def lists(sql: str) -> set[str]:
+    """The names with columns in brackets behind them, such as q in WITH q (a) AS (...)."""
+    found = code(sql)
+    named: set[str] = set()
+    for place, (one, after) in enumerate(pairwise(found)):
+        if after.text != "(" or one.kind not in {Kind.WORD, Kind.NAME}:
+            continue
+        before = found[place - 1] if place else None
+        end = closing(found, place + 1)
+        if one.is_word("AS"):
+            continue
+        is_alias = before is not None and (before.text == ")" or before.is_word("AS"))
+        is_part = [each.text.upper() for each in found[end + 1 : end + 3]] == ["AS", "("]
+        if is_alias or is_part:
+            named.add(bare(one.text).lower())
+    return named
+
+
+def closing(found: list[Token], start: int) -> int:
+    """Where the bracket that opens at a place is closed."""
+    depth = 0
+    for place in range(start, len(found)):
+        depth += (found[place].text == "(") - (found[place].text == ")")
+        if depth == 0:
+            return place
+    return len(found)
+
+
+def names(sql: str) -> set[str]:
+    """Everything in a query that can be the name of a table, a view or a database."""
+    return {bare(one.text) for one in code(sql) if one.kind in {Kind.WORD, Kind.NAME}}
+
+
+def clash(sql: str, modes: set[str]) -> str:
+    """What means something else under the settings of the server than it does here, or nothing."""
+    found = code(sql)
+    if "ORACLE" in modes:
+        return "ORACLE"
+    if "ANSI_QUOTES" in modes and any(one.text.startswith('"') for one in found):
+        return 'ANSI_QUOTES, under which "a" is a name: write names in backticks'
+    if "PIPES_AS_CONCAT" in modes and any(one.text == "||" for one in found):
+        return "PIPES_AS_CONCAT, under which || joins texts: write CONCAT or OR"
+    if "NO_BACKSLASH_ESCAPES" in modes and any("\\" in one.text for one in found):
+        return "NO_BACKSLASH_ESCAPES, under which a backslash is a plain character"
+    if "HIGH_NOT_PRECEDENCE" in modes and any(one.is_word("NOT") for one in found):
+        return "HIGH_NOT_PRECEDENCE, under which NOT binds in another way: use brackets"
+    return ""
 
 
 def variables(sql: str) -> set[str]:
@@ -261,5 +328,5 @@ def without_locks(sql: str) -> tuple[str, bool]:
             end += 2
         spans.append((token.start, found[end - 1].end))
     for start, stop in reversed(spans):
-        sql = sql[:start].rstrip() + " " * (stop < len(sql)) + sql[stop:].lstrip()
+        sql = sql[:start].rstrip(BLANKS) + " " * (stop < len(sql)) + sql[stop:].lstrip(BLANKS)
     return sql, bool(spans)

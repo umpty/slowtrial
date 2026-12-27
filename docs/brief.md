@@ -41,7 +41,7 @@ Python: the users are developers and the work is glue between a server and a par
 ## Scope
 
 - `slowtrial prepare` marks a database as a copy.
-- `slowtrial why` explains one query, tries rewrites and indexes, measures them and names the best. `--index` tries one of your own, `--plan` compares the plan with that of production, `--dry-run` only explains.
+- `slowtrial why` explains one query, tries rewrites and indexes, measures them and names the best. `--index` tries one of your own, `--plan` compares the plan with that of production, `--dry-run` only explains, in which the server can work out parts of a query.
 - `slowtrial log` lists the queries in a slow query log by shape, and gives one as an example.
 - Text and JSON.
 
@@ -72,22 +72,23 @@ Python: the users are developers and the work is glue between a server and a par
 |---|---|
 | Arguments | Parsed into types before anything is read. A password in an address is refused and not repeated |
 | The address | Without encryption only addresses in the own network. With it the certificate is checked |
-| The database | Nothing happens without the mark, which names the server and the database. A replica, a server with replicas, a cluster and a server that is read only are refused, also when the mark is there |
-| The query | Up to 1 MiB and one statement. Read by a lexer of our own that follows the server. Comments that the server runs, `INTO`, locks, waits and functions from a library are refused. Everything runs in a transaction that is read only, which also stops functions and sequences that write |
+| The database | Nothing happens without the mark. It holds the identity, name, port, data directory and address of the server, and the moment its own table was made, which no backup can carry. A replica, a server with replicas, a member of a group or cluster and a server that is read only are refused, also when the mark is there. What cannot be seen is refused too, unless `--allow-unknown` is given |
+| The query | Up to 1 MiB and one statement. Read by a lexer of our own that follows the server. Comments that the server runs, `INTO`, locks, waits, functions from a library, tables on another server and queries that the `sql_mode` of the server reads otherwise are refused. Stored functions are refused unless `--run-functions` is given, also behind views. Everything runs in a transaction that is read only, which stops writes to tables and sequences |
 | Names and values in the output | Control characters and characters that hide themselves are written out. Values are shown as `?`, also in messages of the server |
 | A slow log | Read line by line. A line in a query that looks like a new entry is not believed. What is cut off is counted and its text is not shown |
 | A plan of production | Read as a table and only compared |
 | Signals and crashes | The query is ended in the server and the indexes are removed. The next run removes what is left after `kill -9` |
 
-Out of scope: a server that lies about its version or its counters, and a user who types the name of production to confirm that it is a copy.
+Out of scope: a server that lies about its version or its counters, a user who types the name of production to confirm that it is a copy, a replica that is not connected at that moment, a clone of a whole machine that takes over the address of the first, and what a stored function does after `--run-functions`.
 
 ## Choices
 
 - **Reading before time.** The number of rows and pages is the same in every run, and time is not. So a variant is only timed when it reads less, and only called faster when it also takes less time in a rank test that a few disturbed runs do not decide.
 - **Pages next to rows.** An index that holds every column reads as many rows and far fewer pages. By rows alone it would seem useless.
 - **Hidden indexes.** `INVISIBLE` and `IGNORED` switch an index on and off in milliseconds, so that the variants can take turns.
-- **A rewrite is a replacement in the text.** The rest of the query stays letter by letter what it was. Its result is compared with the original as a set with counts, without `LIMIT`, because the first ten rows can be the same by chance.
-- **Only rewrites with a proof.** Every one has the same result for each value the column can have. The exception is a number that is compared with text, which is marked.
+- **A rewrite is a replacement in the text.** The rest of the query stays letter by letter what it was. Its result is compared with the original as a set with counts, without `LIMIT`, because the first ten rows can be the same by chance. Only floating point numbers may differ, in the last digits.
+- **An index cannot be wrong.** The server gives a right answer with any index. When it is another one, the query leaves it open or a sum is rounded otherwise. That is shown and is no reason against the index.
+- **Only rewrites that can be reasoned.** Every one has the same result for each real date, number and text. The exceptions are found only when the copy holds such a value: a date with a zero in it such as `1985-00-00`, and letters that `LOWER` and the collation see differently, such as the sign for kelvin. A number that is compared with text is another matter, and is marked.
 - **Many rows stay in the server.** Above 10,000 rows the time to send them would hide what an index changes, so the server throws them away.
 
 ## Deviations
@@ -99,7 +100,8 @@ Out of scope: a server that lies about its version or its counters, and a user w
 
 - Thousands of rewrites made by chance give the same rows as the original, on every version in the README.
 - Every recommended statement can be carried out, and the server then counts fewer rows by its own numbers.
-- The definition and checksum of every table are the same before and after each run, also after Ctrl-C.
-- A server without the mark, a replica and a server with a replica are refused.
+- The definition and checksum of every table are the same before and after each run, also after Ctrl-C. The place of an index that the server made for a foreign key is the one exception.
+- A server without the mark, one that got it from a backup, a replica, a server with a replica, a member of a replication group and a Galera node are refused, and so is one where that cannot be seen.
+- Random texts that the server takes as a query with `INTO` are all refused.
 - Values that are marked do not show up in any output or message.
 - Every option, exit code and JSON field is documented and tested.

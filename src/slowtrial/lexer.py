@@ -39,23 +39,29 @@ class Token:
         return self.kind is Kind.WORD and self.text.upper() in words
 
 
+# A name goes on through every character outside of ASCII, also a space that only looks like one.
+# A number ends where the digits end: 1e5into is 1e5 and INTO.
+NAMED = r"[\w$\x80-\U0010FFFF]"
 GRAMMAR = re.compile(
-    r"""
+    rf"""
     (?P<SPACE>\s+)
   | (?P<EXECUTED>/\*M?!(?:[^*]|\*(?!/))*\*/)
   | (?P<HINT>/\*\+(?:[^*]|\*(?!/))*\*/)
-  | (?P<COMMENT>/\*(?:[^*]|\*(?!/))*\*/ | \#[^\n]* | --(?=[\s\x00-\x1f]|\Z)[^\n]*)
+  | (?P<COMMENT>/\*(?:[^*]|\*(?!/))*\*/ | \#[^\n]* | --(?=[\s\x00-\x1f\x7f]|\Z)[^\n]*)
   | (?P<VARIABLE>@@?(?:[\w$.]+|`(?:[^`]|``)*`|'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*")?)
   | (?P<STRING>(?:[nxbNXB]|_[a-zA-Z]\w*\s*)?(?:'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"))
-  | (?P<NUMBER>(?:0[xX][0-9a-fA-F]+|0b[01]+|(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+)(?![\w$])
-      | \d+\.\d*(?![\w$]) | (?<![\w$`)])\.\d+(?![\w$]) | \d+(?![\w$]))
+  | (?P<NUMBER>(?<!{NAMED}\.)(?<!`\.)(?:
+        \d+[eE][+-]?\d+
+      | \d+\.\d*(?:[eE][+-]?\d+)?
+      | (?<!{NAMED})(?<!`)\.\d+(?:[eE][+-]?\d+)?
+      | (?:0[xX][0-9a-fA-F]+|0b[01]+|\d+)(?!{NAMED})))
   | (?P<NAME>`(?:[^`]|``)*`)
-  | (?P<WORD>[\w$]+)
-  | (?P<PLACEHOLDER>\?|:[a-zA-Z_]\w*|(?<![\w`)])%(?:\([^()]{1,64}\))?s\b)
+  | (?P<WORD>{NAMED}+)
+  | (?P<PLACEHOLDER>\?|:[a-zA-Z_]\w*|(?<!{NAMED})(?<![`)])%(?:\([^()]{{1,64}}\))?s\b)
   | (?P<BROKEN>['"`][\s\S]* | /\*[\s\S]*)
   | (?P<SIGN><=>|->>|->|:=|<=|>=|<>|!=|\|\||&&|<<|>>|[\s\S])
     """,
-    re.VERBOSE | re.DOTALL,
+    re.VERBOSE | re.DOTALL | re.ASCII,
 )
 QUOTED = {Kind.STRING, Kind.NAME}
 TOUCHING = {Kind.STRING, Kind.NAME, Kind.WORD, Kind.NUMBER}

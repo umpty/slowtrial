@@ -24,9 +24,10 @@ type Cell = Any
 
 
 def docker(*arguments: str) -> str:
-    return subprocess.run(
+    done = subprocess.run(
         ["docker", *arguments], check=True, capture_output=True, text=True, timeout=600
-    ).stdout.strip()
+    )
+    return f"{done.stdout}{done.stderr if arguments[0] == 'logs' else ''}".strip()
 
 
 @cache
@@ -57,8 +58,10 @@ def run(
 
 
 class Lab:
-    def __init__(self, image: str) -> None:
+    def __init__(self, image: str, *settings: str, container: tuple[str, ...] = ()) -> None:
         self.image = image
+        self.settings = settings
+        self.options = container
         self.password = secrets.token_hex(12)
         self.is_mariadb = "mariadb" in image
         self.container = ""
@@ -66,9 +69,10 @@ class Lab:
 
     def __enter__(self) -> Self:
         self.container = docker(
-            *["run", "--detach", "--rm", "--label", "slowtrial-test", "--cpus", "3"],
+            *["run", "--detach", "--label", "slowtrial-test", "--cpus", "3"],
             *["--memory", "2g", "--publish", "127.0.0.1::3306"],
             *["--env", f"MYSQL_ROOT_PASSWORD={self.password}", "--env", "MYSQL_DATABASE=shop"],
+            *self.options,
             *["--entrypoint", "sh", self.image, "-c"],
             f'exec timeout {LIFETIME} "$(command -v docker-entrypoint.sh || echo /{ENTRY})" "$@"',
             *[
@@ -76,7 +80,13 @@ class Lab:
                 "mariadbd" if self.is_mariadb else "mysqld",
                 "--log-bin-trust-function-creators",
             ],
+            *self.settings,
         )
+        self.find()
+        return self
+
+    def find(self) -> None:
+        """Waits until the server answers. Its port is another one after each start."""
         self.port = int(docker("port", self.container, "3306/tcp").splitlines()[0].rsplit(":")[-1])
         started = time.monotonic()
         while True:
@@ -87,7 +97,7 @@ class Lab:
                     raise
                 time.sleep(0.5)
             else:
-                return self
+                return
 
     def __exit__(
         self,
@@ -95,6 +105,8 @@ class Lab:
         error: BaseException | None,
         trace: TracebackType | None,
     ) -> None:
+        if error is not None:
+            print(docker("logs", "--tail", "40", self.container))
         docker("rm", "--force", "--volumes", self.container)
 
     @property

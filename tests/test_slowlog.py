@@ -142,6 +142,13 @@ def test_names_what_it_could_not_read(tmp_path: Path) -> None:
     assert document["shapes"][0]["query"] == DAMAGED
 
 
+def test_gives_no_example_that_is_cut_off() -> None:
+    cut = entry("select 'secret", 9).replace("secret;", "secret") + entry("select 1")
+    result = run("log", "--example", "1", "-", given=cut)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "cut off or damaged" in result.stderr
+
+
 def test_reads_standard_input_and_refuses_other_files(tmp_path: Path) -> None:
     assert run("log", "-", given=entry("select '\u20ac' from t")).returncode == 0
     empty = run("log", "-", given="nothing here\n")

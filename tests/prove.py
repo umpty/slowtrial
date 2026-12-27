@@ -9,10 +9,13 @@ import sys
 from collections import Counter
 from typing import Any
 
+from pymysql import MySQLError
 from tests.lab import Lab
 
 from slowtrial.address import parse as parse_address
+from slowtrial.errors import UsageError
 from slowtrial.facts import gather, parse, table_names
+from slowtrial.query import read
 from slowtrial.rewrite import rewrites
 from slowtrial.schema import load
 from slowtrial.server import Server
@@ -151,6 +154,91 @@ def prove_rewrites(lab: Lab, chance: random.Random, number: int) -> None:
     assert seen["with rows"] > number / 10
 
 
+PIECES = [
+    *["1", "1.5", ".5", "1e5", "1.", "0x41", "0b1", "a", "`a`", "'a'", '"a"', "''", "@a", "@`a`"],
+    *[
+        "n'a'",
+        "_utf8mb4'a'",
+        "\\N",
+        "\\",
+        "--",
+        "-- ",
+        "--\x01",
+        "--\x7f",
+        "--\u00a0",
+        "#",
+        "/*",
+        "*/",
+    ],
+    *[
+        "/**/",
+        "/*/",
+        "/*!",
+        "/*+",
+        "/*M!",
+        "\n",
+        " ",
+        "\t",
+        "\x0b",
+        "\x0c",
+        "\x00",
+        "\u00a0",
+        "\u2003",
+    ],
+    *[
+        "\u3000",
+        "'",
+        '"',
+        "`",
+        ",",
+        ".",
+        "(",
+        ")",
+        "=",
+        "-",
+        "e",
+        "x",
+        ";",
+        "''",
+        "\\'",
+        "$",
+        "\u00e9",
+    ],
+]
+
+
+def prove_reading(lab: Lab, chance: random.Random, number: int) -> None:
+    """Whatever the server takes as a query with INTO has to be refused."""
+    seen: Counter[str] = Counter()
+    with lab.connect() as connection, connection.cursor() as cursor:
+        for _ in range(number):
+            before = "".join(chance.choices(PIECES, k=chance.randrange(1, 5)))
+            after = "".join(chance.choices(PIECES, k=chance.randrange(4)))
+            start = chance.choice(["SELECT 1", "SELECT ", "SELECT 1 a, "])
+            sql = f"{start}{before}INTO @found{after}"
+            cursor.execute("SET @found = NULL, @a = 7")
+            try:
+                cursor.execute(sql)
+                cursor.fetchall()
+            except MySQLError:
+                seen["refused by the server"] += 1
+                continue
+            cursor.execute("SELECT @found IS NOT NULL")
+            [[has_written]] = cursor.fetchall()
+            try:
+                read(sql)
+            except UsageError:
+                seen["refused here"] += 1
+                seen["written"] += has_written
+                continue
+            if has_written:
+                sys.exit(f"INTO was not seen in {sql!r}")
+            seen["let through"] += 1
+    print(f"reading: {dict(seen)}")
+    assert seen["written"] > number / 100
+    assert seen["let through"] > number / 1000
+
+
 def reads(lab: Lab, sql: str) -> tuple[int, list[Any]]:
     with lab.connect() as connection, connection.cursor() as cursor:
         cursor.execute("FLUSH STATUS")
@@ -203,6 +291,7 @@ def main() -> None:
     with Lab(options.image) as lab:
         lab.load()
         print(f"{options.image}: {lab.ask('SELECT VERSION()')[0][0]}, seed {options.seed}")
+        prove_reading(lab, chance, 10 * options.queries)
         prove_rewrites(lab, chance, options.queries)
         prove_statements(lab, chance)
 
