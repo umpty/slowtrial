@@ -1,5 +1,6 @@
 """A terminal that closes during a run, on every image."""
 
+import errno
 import os
 import select
 import signal
@@ -48,8 +49,13 @@ def read_until(terminal: int, condition: Callable[[], bool]) -> None:
 
 
 def read_for(terminal: int, seconds: float) -> None:
+    """Reads for a while, or until the program is done. Linux makes that an error."""
     end = time.monotonic() + seconds
-    read_until(terminal, lambda: time.monotonic() > end)
+    try:
+        read_until(terminal, lambda: time.monotonic() > end)
+    except OSError as error:
+        if error.errno != errno.EIO:
+            raise
 
 
 def wait_for_end(process: int) -> int:
