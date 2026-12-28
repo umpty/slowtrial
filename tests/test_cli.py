@@ -1,3 +1,4 @@
+import io
 import os
 import subprocess
 import sys
@@ -7,7 +8,7 @@ from pathlib import Path
 import pytest
 from tests.lab import SCRIPT, run
 
-from slowtrial.cli import new_index
+from slowtrial.cli import Progress, new_index
 from slowtrial.schema import Part
 
 
@@ -109,3 +110,29 @@ def test_fails_without_output() -> None:
     result = subprocess.run(["/bin/sh", "-c", '"$0" >&-', SCRIPT], check=False, capture_output=True)
     assert result.returncode == 1
     assert result.stderr.endswith(b": there is no standard output\n")
+
+
+def test_progress_that_cannot_be_written_switches_itself_off(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class Gone(io.StringIO):
+        written = 0
+
+        def isatty(self) -> bool:
+            return True
+
+        def write(self, _: str) -> int:
+            self.written += 1
+            raise OSError(5, "Input/output error")
+
+        def fileno(self) -> int:
+            return file.fileno()
+
+    with (tmp_path / "gone").open("wb") as file:
+        gone = Gone()
+        monkeypatch.setattr(sys, "stderr", gone)
+        progress = Progress(is_shown=True)
+        progress("one")
+        progress("two")
+        monkeypatch.undo()
+    assert gone.written == 1

@@ -6,7 +6,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
 from slowtrial.clean import clean, masked
-from slowtrial.lexer import Kind, Token, is_doubtful, tokens
+from slowtrial.lexer import Kind, Token, capital, is_doubtful, tokens
 from slowtrial.words import counted, seconds
 
 STARTED = re.compile(r".*, Version: .*started with:\s*$")
@@ -273,7 +273,7 @@ def words(found: list[Token]) -> Iterator[str]:
         if is_sign and (before is None or (before.kind is Kind.SIGN and before.text != ")")):
             continue
         if one.kind is Kind.WORD and (
-            one.text.upper() in KEYWORDS or (after is not None and after.text == "(")
+            capital(one.text) in KEYWORDS or (after is not None and after.text == "(")
         ):
             yield one.text.upper()
         else:

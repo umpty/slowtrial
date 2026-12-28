@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 
 from slowtrial.errors import UsageError
-from slowtrial.lexer import Kind, Token, code, tokens
+from slowtrial.lexer import Kind, Token, capital, code, folded, tokens
 
 LONGEST = 1024 * 1024
 WRITES = {"UPDATE", "DELETE", "INSERT", "REPLACE"}
@@ -215,7 +215,7 @@ def refuse(sql: str) -> None:
             raise UsageError("a query with INTO writes, and only reading can be tried")
         if (
             token.kind in {Kind.WORD, Kind.NAME}
-            and bare(token.text).upper() in NEVER
+            and capital(bare(token.text)) in NEVER
             and after is not None
             and after.text == "("
         ):
@@ -238,8 +238,8 @@ def calls(sql: str) -> set[tuple[str, str]]:
             continue
         owner = ""
         if place > 1 and found[place - 1].text == ".":
-            owner = bare(found[place - 2].text).lower()
-        called.add((owner, bare(one.text).lower()))
+            owner = folded(bare(found[place - 2].text))
+        called.add((owner, folded(bare(one.text))))
     return called
 
 
@@ -248,7 +248,7 @@ def is_part(found: list[Token], place: int) -> bool:
     if before is None or not (before.is_word("WITH", "RECURSIVE") or before.text == ","):
         return False
     end = closing(found, place + 1)
-    return [one.text.upper() for one in found[end + 1 : end + 3]] == ["AS", "("]
+    return [capital(one.text) for one in found[end + 1 : end + 3]] == ["AS", "("]
 
 
 def closing(found: list[Token], start: int) -> int:
@@ -300,7 +300,7 @@ def without_locks(sql: str) -> tuple[str, bool]:
     spans: list[tuple[int, int]] = []
     for place, token in enumerate(found):
         words = [
-            one.text.upper() if one.kind is Kind.WORD else "" for one in found[place : place + 4]
+            capital(one.text) if one.kind is Kind.WORD else "" for one in found[place : place + 4]
         ]
         length = 0
         if words[:2] in (["FOR", "UPDATE"], ["FOR", "SHARE"]):
@@ -314,7 +314,7 @@ def without_locks(sql: str) -> tuple[str, bool]:
             end += 2
             while end < len(found) and found[end].text in {",", "."}:
                 end += 2
-        rest = [one.text.upper() for one in found[end : end + 2]]
+        rest = [capital(one.text) for one in found[end : end + 2]]
         if rest[:1] == ["NOWAIT"]:
             end += 1
         elif rest == ["SKIP", "LOCKED"] or rest[:1] == ["WAIT"]:

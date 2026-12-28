@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from importlib.metadata import version
 from pathlib import Path
 from typing import NoReturn, override
@@ -50,6 +51,23 @@ class Parser(argparse.ArgumentParser):
         self.exit(WRONG_USAGE, f"{self.prog}: {clean(message)}\n")
 
 
+def say(text: str) -> bool:
+    """Writes to standard error, and tells whether that is still possible.
+
+    A terminal can be gone. No message is worth an exception then, not even at the very end.
+    """
+    if sys.stderr is None:
+        return False
+    try:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+    except OSError, ValueError:
+        with suppress(OSError, ValueError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stderr.fileno())
+        return False
+    return True
+
+
 class Progress:
     """One line on the terminal that says what is going on."""
 
@@ -58,8 +76,7 @@ class Progress:
 
     def __call__(self, text: str) -> None:
         if self.is_shown:
-            sys.stderr.write(f"\r\x1b[K{clean(text)}")
-            sys.stderr.flush()
+            self.is_shown = say(f"\r\x1b[K{clean(text)}")
 
 
 def between(low: float, high: float, read: Callable[[str], float]) -> Callable[[str], float]:
@@ -244,24 +261,23 @@ def run_prepare(options: argparse.Namespace, signals: Signals) -> tuple[str, int
     with connect(options, 60) as server:
         schema = server.address.schema
         found = marker.look_around(server)
-        sys.stderr.write(
+        say(
             f"{clean(schema)} on {clean(server.address.where)}: {server.name}, "
             f"{size(found.bytes)}, {counted(found.others, 'other session')} in it\n"
         )
         marker.alone(server, allows_unknown=options.allow_unknown)
         if found.unknown:
-            sys.stderr.write(f"Note: {clean(rights.listed(found.unknown))}\n")
+            say(f"Note: {clean(rights.listed(found.unknown))}\n")
         if options.dry_run:
             return "Nothing was marked\n", DONE
         typed = options.confirm
         if typed is None:
             if not sys.stdin or not sys.stdin.isatty():
                 raise UsageError(f"--confirm {schema} is needed where nobody can type it")
-            sys.stderr.write(
+            say(
                 "Indexes will be made and removed in it, and queries run at full load.\n"
                 f"Type {clean(schema)} to confirm that it is a copy: "
             )
-            sys.stderr.flush()
             typed = sys.stdin.readline().strip()
         if typed != schema:
             raise StopError("the name is another one, and nothing was marked")
@@ -282,6 +298,7 @@ def run_why(options: argparse.Namespace, signals: Signals) -> tuple[str, int]:
             around = marker.alone(server, allows_unknown=options.allow_unknown)
             marker.lock(server)
             notes = [rights.listed(around.unknown)] if around.unknown else []
+            notes += unlogged(server, is_dry=options.dry_run)
             with signals.held():
                 notes += remains(server, is_dry=options.dry_run)
             notes += check(server, asked, options)
@@ -308,6 +325,15 @@ def run_why(options: argparse.Namespace, signals: Signals) -> tuple[str, int]:
             return text + "\n", INCOMPLETE if found.gaps else DONE
     finally:
         progress("")
+
+
+def unlogged(server: Server, *, is_dry: bool) -> list[str]:
+    """Says it when what is made and removed goes into the log for replicas."""
+    if is_dry or not server.is_logged or server.variable("log_bin") not in marker.YES:
+        return []
+    privilege = "BINLOG ADMIN" if server.is_mariadb else "SESSION_VARIABLES_ADMIN"
+    [grant] = rights.grants(server, [rights.Unknown("", privilege)])
+    return [f"every index made here goes into the binary log too: {grant}; keeps them out"]
 
 
 def remains(server: Server, *, is_dry: bool) -> list[str]:
@@ -419,7 +445,7 @@ def code_of(error: StopError | Stopped, signals: Signals) -> int:
 def complain(error: BaseException, text: str) -> None:
     """Writes what went wrong, and what is left behind because of it."""
     for one in (text, *getattr(error, "__notes__", ())):
-        sys.stderr.write(f"{PROGRAM}: {clean(one)}\n")
+        say(f"{PROGRAM}: {clean(one)}\n")
 
 
 def main() -> int:
@@ -443,7 +469,9 @@ def main() -> int:
         return code_of(error, signals)
     except OSError as error:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        if signals.first is not None:
+            return SIGNALLED + signals.first
         if error.errno != CLOSED_PIPE:
-            sys.stderr.write(f"{PROGRAM}: {error.strerror}\n")
+            say(f"{PROGRAM}: {error.strerror}\n")
             return FAILED
     return DONE

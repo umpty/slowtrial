@@ -11,6 +11,7 @@ from slowtrial.clean import clean
 SIGNALLED = 128
 STDERR = 2
 NAMES = ("SIGINT", "SIGTERM", "SIGHUP")
+HANGUP = getattr(signal, "SIGHUP", None)
 SAME_KEY_SECONDS = 1.0
 
 
@@ -32,7 +33,8 @@ class Signals:
     """The first signal is an exception in the work, and waits while something is removed.
 
     A later one ends the program at once and names what may be left. One that comes right after
-    another is the same key: a shell and a program in between can both pass it on.
+    another is the same key: a shell and a program in between can both pass it on. And a terminal
+    that is gone can say so more than once, without anybody being in a hurry.
     """
 
     def __init__(self) -> None:
@@ -42,15 +44,17 @@ class Signals:
         self.made: list[str] = []
 
     def watch(self) -> None:
+        """Leaves a signal alone that was switched off before the start, as nohup does."""
         for name in NAMES:
-            if hasattr(signal, name):
-                signal.signal(getattr(signal, name), self.receive)
+            number = getattr(signal, name, None)
+            if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
+                signal.signal(number, self.receive)
 
     def receive(self, number: int, _: object = None) -> None:
         now = time.monotonic()
         is_repeated = self.first is not None and now - self.last < SAME_KEY_SECONDS
         self.last = now
-        if is_repeated:
+        if is_repeated or (self.first is not None and number == HANGUP):
             return
         if self.first is not None:
             self.leave(number)

@@ -25,7 +25,7 @@ Where Docker has no Linux containers, as on the workers with macOS and Windows, 
 make prove IMAGE=mariadb:11.8.10 SEED=7
 ```
 
-makes thousands of queries by chance and compares each rewrite with the answer of the server. It then carries out what is recommended and counts the rows with the server's own numbers. CI does that for each version that the README names, once a week and when a pull request goes from draft to ready. Open it as a draft, and merge it when `prove` is green too. After a later change make it a draft and ready again. `make bench` measures the budgets in `docs/brief.md`.
+makes thousands of queries by chance and compares each rewrite with the answer of the server. It then carries out what is recommended and counts the rows with the server's own numbers. CI does that for each version that the README names, once a week and when somebody starts it. A maintainer runs `gh workflow run prove --ref <branch>` once for the last commit of a pull request that changes the program, and merges when that is green too. `make bench` measures the budgets in `docs/brief.md`.
 
 ## Parts
 

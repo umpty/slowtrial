@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib import resources
 
+from slowtrial.lexer import capital
 from slowtrial.query import NEVER, calls, names
 from slowtrial.rights import Unknown
 from slowtrial.schema import ENGINES
@@ -66,7 +67,7 @@ def look_at_calls(server: Server, schema: str, text: str, found: Reach) -> None:
     called = calls(text)
     found.functions |= {f"{owner}.{name}" for owner, name in called if owner}
     alone = {name for owner, name in called if not owner}
-    found.banned |= {name for name in alone if name.upper() in NEVER}
+    found.banned |= {name for name in alone if capital(name) in NEVER}
     # The server takes e with an accent for e when it looks a function up. Nothing here can.
     found.strange |= {name for name in alone if not PLAIN.fullmatch(name)}
     for some in groups(sorted(alone)):
