@@ -4,8 +4,6 @@
 
 Explains why a MySQL or MariaDB query is slow and proves on a copy whether an index helps.
 
-Not released yet.
-
 ## Install and update
 
 ```sh
