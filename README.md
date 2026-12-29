@@ -107,7 +107,7 @@ slowtrial why --json query.sql
 
 ### Servers
 
-Tested on MySQL 8.0, 8.4, 9.7 and 26.10, Percona Server 8.4, and MariaDB 10.6, 10.11, 11.4, 11.8, 12.3 and 13.1. Older ones cannot hide an index and are refused.
+It works with MySQL 8.0, 8.4, 9.7 and 26.10, Percona Server 8.4, and MariaDB 10.6, 10.11, 11.4, 11.8, 12.3 and 13.1. Older ones cannot hide an index and are refused.
 
 It needs all rights on the database of the copy. To see that the server stands alone it needs `PROCESS`, and `REPLICATION CLIENT` on MySQL or `REPLICA MONITOR` on MariaDB. `SELECT` on `mysql` lets it tell the size of an index.
 
